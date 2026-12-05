@@ -1,0 +1,12 @@
+[
+  "nod",
+  "pqrs_cf_array",
+  "pqrs_cf_string",
+  "pqrs_dispatcher",
+  "pqrs_environment_variable",
+  "pqrs_filesystem",
+  "pqrs_gsl",
+  "pqrs_osx_autorelease_pool",
+  "type_safe",
+  "ut"
+]
