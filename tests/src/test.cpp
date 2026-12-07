@@ -841,6 +841,87 @@ int main() {
     expect(monitor.wait_until_enqueued_file_body(path, std::nullopt));
   };
 
+  "symlinks track changes outside the original directory"_test = [] {
+    using namespace std::string_literals;
+    using availability = pqrs::osx::file_monitor::availability;
+
+    const auto path = "target/linked-file/source/config"s;
+    std::filesystem::remove_all("target/linked-file");
+    std::filesystem::create_directories("target/linked-file/source");
+    std::filesystem::create_directories("target/linked-file/first");
+    std::filesystem::create_directories("target/linked-file/second");
+    std::ofstream("target/linked-file/second/config") << "second";
+    std::filesystem::create_symlink("../first/config", path);
+
+    test_file_monitor monitor({.files = {path}});
+    expect(monitor.get_snapshot().last_file_bodies.contains(path));
+    expect(!monitor.get_last_file_body(path));
+
+    system("/bin/echo -n first > target/linked-file/first/config");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "first"s &&
+             state.get_last_availability(path) == availability::available;
+    }));
+
+    system("/bin/echo -n updated > target/linked-file/first/config");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "updated"s;
+    }));
+
+    system("/bin/ln -s ../second/config target/linked-file/source/next && "
+           "/bin/mv -fh target/linked-file/source/next target/linked-file/source/config");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "second"s;
+    }));
+
+    system("/bin/echo -n redirected > target/linked-file/second/config");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "redirected"s;
+    }));
+  };
+
+  "directory symlink chains track creation and replacement"_test = [] {
+    using namespace std::string_literals;
+
+    const auto path = "target/linked-directory/source/config/file"s;
+    std::filesystem::remove_all("target/linked-directory");
+    std::filesystem::create_directories("target/linked-directory/source");
+    std::filesystem::create_directories("target/linked-directory/links");
+    std::filesystem::create_directories("target/linked-directory/first");
+    std::filesystem::create_directories("target/linked-directory/second");
+    std::ofstream("target/linked-directory/first/file") << "first";
+    std::ofstream("target/linked-directory/second/file") << "second";
+    std::filesystem::create_symlink("../first", "target/linked-directory/links/current");
+
+    // Keep both target directories registered throughout the retargeting.
+    test_file_monitor monitor({.files = {path,
+                                         "target/linked-directory/first/file",
+                                         "target/linked-directory/second/file"}});
+    expect(monitor.get_snapshot().last_file_bodies.contains(path));
+    expect(!monitor.get_last_file_body(path));
+
+    system("/bin/ln -s ../links/current target/linked-directory/source/config");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "first"s;
+    }));
+
+    system("/bin/echo -n updated > target/linked-directory/first/file");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "updated"s;
+    }));
+
+    system("/bin/ln -s ../second target/linked-directory/links/next && "
+           "/bin/mv -fh target/linked-directory/links/next target/linked-directory/links/current");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "second"s;
+    }));
+
+    system("/bin/echo -n redirected > target/linked-directory/second/file");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "redirected"s;
+    }));
+  };
+
   "stream restart preserves unaffected files"_test = [] {
     using namespace std::string_literals;
     using availability = pqrs::osx::file_monitor::availability;

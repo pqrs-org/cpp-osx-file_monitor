@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,7 @@
 #include <string>
 #include <system_error>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -85,10 +87,6 @@ public:
                                                parameters_(parameters) {
     dispatcher_client_constructor_exception_guard_.initialize(
         [&] {
-          for (const auto& f : parameters_.files) {
-            watched_directories_.insert(dirname(f));
-          }
-
           queue_ = dispatch_queue_create("org.pqrs.osx.file_monitor", DISPATCH_QUEUE_SERIAL);
           try {
             // The manager serializes access internally. Keep allocation failures on
@@ -108,7 +106,7 @@ public:
 
     // Run the stream cleanup on `queue_` itself to serialize against `static_stream_callback`.
     dispatch_sync(queue_, ^{
-      release_stream(true);
+      release_stream(stream_, true);
       impl::file_monitors_manager::erase(this);
     });
 
@@ -117,7 +115,9 @@ public:
 
   void async_start() {
     enqueue_to_dispatcher([this] {
-      register_stream();
+      if (!stream_) {
+        update_stream();
+      }
     });
   }
 
@@ -141,99 +141,62 @@ public:
   }
 
 private:
-  [[nodiscard]] static std::string dirname(const std::string& path) {
-    auto parent = std::filesystem::path(path).parent_path().string();
-    if (parent.empty()) {
-      return ".";
-    }
-    return parent;
-  }
+  using stream_directories = std::unordered_set<std::string>;
 
-  [[nodiscard]] static std::optional<std::string> canonical_path(const std::string& path) {
-    std::error_code error_code;
-    auto canonical_path = std::filesystem::canonical(path, error_code);
-    if (error_code) {
-      return std::nullopt;
-    }
-    return canonical_path.string();
-  }
-
-  // This method is executed in the dispatcher thread.
-  void register_stream() {
-    // Skip if already started.
-
-    if (stream_) {
-      return;
-    }
-
-    auto directories = make_stream_directories();
+  // Start the new stream before retiring the old one. If registration fails,
+  // keep receiving events for the previous roots so a later event can retry.
+  bool replace_stream(stream_directories roots) {
+    auto directories = cf::make_cf_mutable_array();
     if (!directories) {
-      return;
+      return false;
+    }
+    for (const auto& root : roots) {
+      if (auto directory = cf::make_cf_string(root)) {
+        CFArrayAppendValue(*directories, *directory);
+      }
     }
 
     FSEventStreamContext context{0};
     context.info = this;
-
-    // kFSEventStreamCreateFlagWatchRoot and kFSEventStreamCreateFlagFileEvents are required in the following case.
-    // (When directory == ~/.karabiner.d/configuration, file == ~/.karabiner.d/configuration/xxx.json)
-    //
-    // $ mkdir ~/.karabiner.d/configuration
-    // $ touch ~/.karabiner.d/configuration/xxx.json
-    // $ mv ~/.karabiner.d/configuration ~/.karabiner.d/configuration.back
-    // $ ln -s ~/file-synchronisation-service/karabiner.d/configuration ~/.karabiner.d/
-    // $ touch ~/.karabiner.d/configuration/xxx.json
-
-    auto flags = FSEventStreamCreateFlags(0);
-    flags |= kFSEventStreamCreateFlagWatchRoot;
-    flags |= kFSEventStreamCreateFlagMarkSelf;
-    flags |= kFSEventStreamCreateFlagFileEvents;
-
-    stream_ = FSEventStreamCreate(kCFAllocatorDefault,
-                                  static_stream_callback,
-                                  &context,
-                                  *directories,
-                                  kFSEventStreamEventIdSinceNow,
-                                  0.1, // 100 ms
-                                  flags);
-    if (!stream_) {
+    auto stream = FSEventStreamCreate(kCFAllocatorDefault,
+                                      static_stream_callback,
+                                      &context,
+                                      *directories,
+                                      kFSEventStreamEventIdSinceNow,
+                                      0.1, // 100 ms
+                                      kFSEventStreamCreateFlagWatchRoot |
+                                          kFSEventStreamCreateFlagMarkSelf |
+                                          kFSEventStreamCreateFlagFileEvents);
+    if (!stream) {
       enqueue_to_dispatcher([this] {
         error_occurred("FSEventStreamCreate is failed.");
       });
-    } else {
-      FSEventStreamSetDispatchQueue(stream_,
-                                    queue_);
-      if (!FSEventStreamStart(stream_)) {
-        release_stream(false);
-
-        enqueue_to_dispatcher([this] {
-          error_occurred("FSEventStreamStart is failed.");
-        });
-      } else {
-        ready_ = true;
-        // Start delivering events before reading the current contents. This also
-        // discovers files moved into place with their containing directory.
-        update_watched_directory_availabilities(false);
-        refresh_watched_files();
-      }
+      return false;
     }
+
+    FSEventStreamSetDispatchQueue(stream, queue_);
+    if (!FSEventStreamStart(stream)) {
+      release_stream(stream, false);
+      enqueue_to_dispatcher([this] {
+        error_occurred("FSEventStreamStart is failed.");
+      });
+      return false;
+    }
+
+    auto previous = std::exchange(stream_, stream);
+    stream_roots_ = std::move(roots);
+    ready_ = true;
+    release_stream(previous, true);
+    return true;
   }
 
-  void refresh_watched_files() {
-    for (const auto& file_path : parameters_.files) {
-      refresh_watched_file(file_path, make_stream_file_paths(file_path));
-    }
-  }
-
-  void release_stream(bool stop_stream) {
-    ready_ = false;
-
-    if (stream_) {
-      if (stop_stream) {
-        FSEventStreamStop(stream_);
+  static void release_stream(FSEventStreamRef stream, bool stop) {
+    if (stream) {
+      if (stop) {
+        FSEventStreamStop(stream);
       }
-      FSEventStreamInvalidate(stream_);
-      FSEventStreamRelease(stream_);
-      stream_ = nullptr;
+      FSEventStreamInvalidate(stream);
+      FSEventStreamRelease(stream);
     }
   }
 
@@ -267,49 +230,66 @@ private:
       }
     }
 
-    self->enqueue_to_dispatcher([self, fs_events] {
-      self->stream_callback(fs_events);
+    // Keep the originating stream alive until the dispatcher can distinguish
+    // its events from events queued by a replacement stream.
+    auto source = const_cast<FSEventStreamRef>(stream);
+    FSEventStreamRetain(source);
+    std::shared_ptr<std::remove_pointer_t<FSEventStreamRef>> retained_stream(source, FSEventStreamRelease);
+    self->enqueue_to_dispatcher([self, fs_events, retained_stream] {
+      if (self->stream_ == retained_stream.get()) {
+        self->update_stream(*fs_events);
+      }
     });
   }
 
   // This method is executed in the dispatcher thread.
-  void stream_callback(pqrs::not_null_shared_ptr_t<std::vector<fs_event>> fs_events) {
-    if (std::ranges::any_of(*fs_events, [](const auto& e) {
-          return e.flags & (kFSEventStreamEventFlagRootChanged |
+  void update_stream(const std::vector<fs_event>& events = {}) {
+    const bool force_restart = std::ranges::any_of(events, [](const auto& event) {
+      return event.flags & (kFSEventStreamEventFlagRootChanged |
                             kFSEventStreamEventFlagKernelDropped |
                             kFSEventStreamEventFlagUserDropped);
-        })) {
-      // Refresh from disk after restarting. Keep the previous bodies so files
-      // unaffected by the restart do not generate availability or body signals.
-      release_stream(true);
-      register_stream();
+    });
+    auto paths = resolve_watched_paths();
+    auto roots = make_stream_roots(paths);
+    const bool restarted = (!stream_ || force_restart || roots != stream_roots_) &&
+                           replace_stream(std::move(roots));
+    if (!stream_) {
       return;
     }
 
-    update_watched_directory_availabilities();
+    if (restarted) {
+      // Read after the new stream starts. If a link moved during registration,
+      // reconcile again with the roots from the latest resolution.
+      paths = resolve_watched_paths();
+      if (make_stream_roots(paths) != stream_roots_) {
+        enqueue_to_dispatcher([this] {
+          update_stream();
+        });
+      }
+    }
 
-    for (const auto& file_path : parameters_.files) {
-      auto paths = make_stream_file_paths(file_path);
-      auto previous = stream_file_paths_.find(file_path);
+    for (size_t i = 0; i < paths.size(); ++i) {
+      const bool path_changed = i >= watched_paths_.size() || paths[i] != watched_paths_[i];
       bool matched = false;
-      bool emit_body_signal = false;
-      for (const auto& e : *fs_events) {
-        if (paths.matches(e) ||
-            (previous != stream_file_paths_.end() && previous->second.matches(e))) {
+      bool external_change = false;
+      for (const auto& event : events) {
+        if (paths[i].matches(event) ||
+            (i < watched_paths_.size() && watched_paths_[i].matches(event))) {
           matched = true;
           // A coalesced directory event may include changes from other processes.
-          if ((e.flags & kFSEventStreamEventFlagMustScanSubDirs) ||
-              !(e.flags & kFSEventStreamEventFlagOwnEvent)) {
-            emit_body_signal = true;
+          if ((event.flags & kFSEventStreamEventFlagMustScanSubDirs) ||
+              !(event.flags & kFSEventStreamEventFlagOwnEvent)) {
+            external_change = true;
             break;
           }
         }
       }
 
-      if (matched) {
-        refresh_watched_file(file_path, std::move(paths), emit_body_signal);
+      if (restarted || path_changed || matched || force_restart) {
+        refresh_watched_file(parameters_.files[i], force_restart || !matched || external_change);
       }
     }
+    watched_paths_ = std::move(paths);
   }
 
   void emit_file_changed(const std::string& file_path,
@@ -328,102 +308,122 @@ private:
     });
   }
 
-  struct stream_file_paths {
-    std::filesystem::path entry;
+  struct watched_path {
     std::filesystem::path target;
+    std::vector<std::filesystem::path> links;
+
+    bool operator==(const watched_path&) const = default;
 
     [[nodiscard]] bool matches(const fs_event& event) const {
       const auto matches_path = [&](const std::filesystem::path& path) {
         if (path.empty()) {
           return false;
         }
-        if (event.flags & kFSEventStreamEventFlagMustScanSubDirs) {
+        // An entire directory can be moved into place with its files already
+        // present. FSEvents may report only the directory in that case.
+        const bool scan_subtree = (event.flags & kFSEventStreamEventFlagMustScanSubDirs) ||
+                                  ((event.flags & kFSEventStreamEventFlagItemIsDir) &&
+                                   (event.flags & (kFSEventStreamEventFlagItemCreated |
+                                                   kFSEventStreamEventFlagItemRemoved |
+                                                   kFSEventStreamEventFlagItemRenamed)));
+        if (scan_subtree) {
           return std::ranges::mismatch(event.path, path).in1 == event.path.end();
         }
         return path == event.path;
       };
 
-      return matches_path(entry) || matches_path(target);
+      return matches_path(target) || std::ranges::any_of(links, matches_path);
     }
   };
 
-  [[nodiscard]] static stream_file_paths make_stream_file_paths(const std::string& file_path) {
-    // Resolve the parent separately so events for the directory entry still
-    // match when the final component is a symlink or has been removed.
+  [[nodiscard]] static watched_path resolve_watched_path(const std::string& file_path) {
     std::error_code error_code;
-    auto parent = std::filesystem::absolute(dirname(file_path), error_code);
-    std::filesystem::path entry;
-    if (!error_code) {
-      parent = std::filesystem::weakly_canonical(parent, error_code);
-      if (!error_code) {
-        entry = parent / std::filesystem::path(file_path).filename();
-      }
+    auto path = std::filesystem::absolute(file_path, error_code);
+    if (error_code || file_path.empty()) {
+      return {};
     }
 
-    return {std::move(entry), canonical_path(file_path).value_or("")};
+    watched_path result;
+    auto resolved = path.root_path();
+    const auto relative_path = path.relative_path();
+    std::deque<std::filesystem::path> pending(relative_path.begin(), relative_path.end());
+
+    // Resolve each link separately so we can watch every link entry, including
+    // directory links and chains whose final target does not yet exist.
+    constexpr size_t max_symlink_hops = 40;
+    while (!pending.empty()) {
+      auto component = std::move(pending.front());
+      pending.pop_front();
+
+      if (component == ".") {
+        continue;
+      }
+      if (component == "..") {
+        resolved = resolved.parent_path();
+        continue;
+      }
+
+      auto entry = resolved / component;
+      auto target = std::filesystem::read_symlink(entry, error_code);
+      if (error_code) {
+        resolved = std::move(entry);
+        continue;
+      }
+
+      if (result.links.size() == max_symlink_hops) {
+        return result;
+      }
+      result.links.push_back(std::move(entry));
+      if (target.is_absolute()) {
+        resolved = target.root_path();
+      }
+      const auto relative_target = target.relative_path();
+      pending.insert(pending.begin(), relative_target.begin(), relative_target.end());
+    }
+
+    // Use the filesystem spelling for an existing target, including on volumes
+    // where paths are case-insensitive.
+    auto canonical = std::filesystem::canonical(resolved, error_code);
+    result.target = error_code ? std::move(resolved) : std::move(canonical);
+    return result;
   }
 
-  void update_watched_directory_availabilities(bool refresh_changed_files = true) {
-    for (const auto& directory_path : watched_directories_) {
-      auto current_available = static_cast<bool>(file_monitor::canonical_path(directory_path));
-      auto it = directory_availabilities_.find(directory_path);
-      auto previous_available = it != std::end(directory_availabilities_) && it->second == availability::available;
+  [[nodiscard]] std::vector<watched_path> resolve_watched_paths() const {
+    std::vector<watched_path> paths;
+    paths.reserve(parameters_.files.size());
+    for (const auto& file : parameters_.files) {
+      paths.push_back(resolve_watched_path(file));
+    }
+    return paths;
+  }
 
-      if (current_available != previous_available) {
-        auto availability = current_available ? availability::available : availability::unavailable;
-        directory_availabilities_[directory_path] = availability;
-        if (refresh_changed_files) {
-          for (const auto& file_path : parameters_.files) {
-            if (dirname(file_path) == directory_path) {
-              refresh_watched_file(file_path, make_stream_file_paths(file_path));
-            }
-          }
+  [[nodiscard]] static stream_directories make_stream_roots(const std::vector<watched_path>& paths) {
+    stream_directories roots;
+    const auto add_parent = [&](const std::filesystem::path& entry) {
+      // Watch an existing ancestor until the rest of the path is created.
+      for (auto parent = entry.parent_path(); !parent.empty(); parent = parent.parent_path()) {
+        std::error_code error_code;
+        if (std::filesystem::is_directory(parent, error_code)) {
+          roots.insert(parent.string());
+          break;
+        }
+        if (parent == parent.root_path()) {
+          break;
         }
       }
-    }
-  }
+    };
 
-  [[nodiscard]] cf::cf_ptr<CFMutableArrayRef> make_stream_directories() const {
-    auto directories = cf::make_cf_mutable_array();
-    if (!directories) {
-      return nullptr;
-    }
-
-    std::unordered_set<std::string> stream_directories;
-    for (const auto& directory_path : watched_directories_) {
-      stream_directories.insert(find_stream_directory(directory_path));
-    }
-
-    for (const auto& directory_path : stream_directories) {
-      if (auto directory = cf::make_cf_string(directory_path)) {
-        CFArrayAppendValue(*directories, *directory);
+    for (const auto& path : paths) {
+      add_parent(path.target);
+      for (const auto& link : path.links) {
+        add_parent(link);
       }
     }
-
-    return directories;
-  }
-
-  [[nodiscard]] std::string find_stream_directory(std::string directory_path) const {
-    while (!directory_path.empty()) {
-      if (file_monitor::canonical_path(directory_path)) {
-        return directory_path;
-      }
-
-      auto parent = dirname(directory_path);
-      if (parent == directory_path) {
-        break;
-      }
-      directory_path = parent;
-    }
-
-    return ".";
+    return roots;
   }
 
   void refresh_watched_file(const std::string& file_path,
-                            stream_file_paths paths,
-                            bool emit_body_signal = true) {
-    stream_file_paths_.insert_or_assign(file_path, std::move(paths));
-
+                            bool emit_body_signal) {
     auto [updated, file_body, availability] = update_file_bodies(file_path);
     if (availability) {
       emit_watched_file_availability_changed(file_path,
@@ -466,12 +466,11 @@ private:
   }
 
   const parameters parameters_;
-  std::unordered_set<std::string> watched_directories_;
   dispatch_queue_t queue_{};
   FSEventStreamRef stream_{};
   std::atomic<bool> ready_{false};
-  std::unordered_map<std::string, availability> directory_availabilities_;
-  std::unordered_map<std::string, stream_file_paths> stream_file_paths_;
+  stream_directories stream_roots_;
+  std::vector<watched_path> watched_paths_;
   std::unordered_map<std::string, file_body_ptr> file_bodies_;
 
   class impl {
