@@ -878,6 +878,85 @@ int main() {
     expect(monitor.wait_until([&](const auto& state) {
       return state.get_last_file_body(path) == "redirected"s;
     }));
+    monitor.clear_results();
+    system("/bin/rm target/linked-file/source/config");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(path) == availability::unavailable &&
+             state.last_file_bodies.contains(path) &&
+             !state.get_last_file_body(path);
+    }));
+    expect(monitor.wait_until_ready());
+
+    system("/bin/ln -s ../first/config target/linked-file/source/config");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "updated"s &&
+             state.get_last_availability(path) == availability::available;
+    }));
+  };
+
+  "parent traversal tracks removal and recreation of an intermediate directory"_test = [] {
+    using namespace std::string_literals;
+    using availability = pqrs::osx::file_monitor::availability;
+
+    const auto path = "target/parent-traversal/bridge/../config"s;
+    std::filesystem::remove_all("target/parent-traversal");
+    std::filesystem::create_directories("target/parent-traversal/bridge");
+    std::ofstream("target/parent-traversal/config") << "contents";
+
+    test_file_monitor monitor({.files = {path}});
+    expect(monitor.get_last_file_body(path) == "contents"s);
+    expect(monitor.get_last_availability(path) == availability::available);
+    monitor.clear_results();
+
+    system("/bin/rmdir target/parent-traversal/bridge");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(path) == availability::unavailable &&
+             state.last_file_bodies.contains(path) &&
+             !state.get_last_file_body(path);
+    }));
+    expect(std::filesystem::exists("target/parent-traversal/config"));
+    expect(monitor.wait_until_enqueued_file_body(path, std::nullopt));
+
+    monitor.clear_results();
+    system("/bin/mkdir target/parent-traversal/bridge");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(path) == availability::available &&
+             state.get_last_file_body(path) == "contents"s;
+    }));
+  };
+
+  "vnode watches survive removing a directory that contains a link"_test = [] {
+    using namespace std::string_literals;
+    using availability = pqrs::osx::file_monitor::availability;
+
+    const auto path = "target/vnode-parent/source/config"s;
+    std::filesystem::remove_all("target/vnode-parent");
+    std::filesystem::create_directories("target/vnode-parent/source");
+    std::filesystem::create_directories("target/vnode-parent/destination");
+    std::ofstream("target/vnode-parent/destination/config") << "before";
+    std::filesystem::create_symlink("../destination/config", path);
+
+    test_file_monitor monitor({.files = {path}});
+    expect(monitor.get_last_file_body(path) == "before"s);
+
+    system("/bin/mv target/vnode-parent/source target/vnode-parent/moved");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(path) == availability::unavailable &&
+             state.last_file_bodies.contains(path) &&
+             !state.get_last_file_body(path);
+    }));
+    expect(monitor.wait_until_ready());
+
+    system("/bin/mv target/vnode-parent/moved target/vnode-parent/source");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "before"s &&
+             state.get_last_availability(path) == availability::available;
+    }));
+
+    system("/bin/echo -n after > target/vnode-parent/destination/config");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "after"s;
+    }));
   };
 
   "directory symlink chains track creation and replacement"_test = [] {
@@ -1023,10 +1102,16 @@ int main() {
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
 
+    std::filesystem::remove_all("target/destruction_test");
+    std::filesystem::create_directories("target/destruction_test/source");
+    std::filesystem::create_directories("target/destruction_test/destination");
+    std::ofstream("target/destruction_test/destination/config") << "contents";
+    std::filesystem::create_symlink("../destination/config", "target/destruction_test/source/config");
+
     auto monitor = std::make_unique<pqrs::osx::file_monitor>(
         dispatcher,
         pqrs::osx::file_monitor::parameters{
-            .files = {"target/destruction_test"},
+            .files = {"target/destruction_test/source/config"},
         });
 
     monitor->async_start();

@@ -17,9 +17,11 @@
 #include <CoreServices/CoreServices.h>
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <fcntl.h>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -32,9 +34,11 @@
 #include <pqrs/gsl.hpp>
 #include <pqrs/signal_slot/signal.hpp>
 #include <string>
+#include <sys/stat.h>
 #include <system_error>
 #include <tuple>
 #include <type_traits>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -104,8 +108,9 @@ public:
     // while we tear down the FSEvent stream on `queue_`.
     detach_from_dispatcher();
 
-    // Run the stream cleanup on `queue_` itself to serialize against `static_stream_callback`.
+    // Retire the native watchers on their queue after detaching from the dispatcher.
     dispatch_sync(queue_, ^{
+      vnode_watches_.clear();
       release_stream(stream_, true);
       impl::file_monitors_manager::erase(this);
     });
@@ -115,14 +120,14 @@ public:
 
   void async_start() {
     enqueue_to_dispatcher([this] {
-      if (!stream_) {
+      if (!ready()) {
         update_stream();
       }
     });
   }
 
-  // Returns whether the FSEvents stream is running. Initial file notifications
-  // are delivered asynchronously after the stream starts.
+  // Returns whether monitoring is active. Initial file notifications are
+  // delivered asynchronously after it starts.
   [[nodiscard]] bool ready() const noexcept {
     return ready_.load();
   }
@@ -142,10 +147,17 @@ public:
 
 private:
   using stream_directories = std::unordered_set<std::string>;
+  using vnode_directories = std::unordered_map<std::string, unsigned long>;
 
   // Start the new stream before retiring the old one. If registration fails,
   // keep receiving events for the previous roots so a later event can retry.
   bool replace_stream(stream_directories roots) {
+    if (roots.empty()) {
+      release_stream(std::exchange(stream_, nullptr), true);
+      stream_roots_.clear();
+      return true;
+    }
+
     auto directories = cf::make_cf_mutable_array();
     if (!directories) {
       return false;
@@ -185,7 +197,6 @@ private:
 
     auto previous = std::exchange(stream_, stream);
     stream_roots_ = std::move(roots);
-    ready_ = true;
     release_stream(previous, true);
     return true;
   }
@@ -249,27 +260,38 @@ private:
                             kFSEventStreamEventFlagKernelDropped |
                             kFSEventStreamEventFlagUserDropped);
     });
-    auto paths = resolve_watched_paths();
+    // FSEvents watches the resolved target's parent so writes and replacements
+    // are reported even when an editor replaces the target with a new file.
+    //
+    // A symlink can be renamed, removed, or replaced in its own parent while
+    // the target directory stays unchanged. Watch entries in the link's parent
+    // with vnode notifications. For example, adding "/tmp"'s parent to FSEvents
+    // would recursively watch "/", instead of just detecting changes to the link.
+    //
+    // "bridge/../config" still requires "bridge" to be traversable. Watch
+    // "bridge" itself with vnode notifications while it exists. If it
+    // disappears, watch entries in the nearest existing ancestor and
+    // move the watch back to "bridge" when it reappears.
+    auto paths = resolve_watched_paths(watched_paths_);
     auto roots = make_stream_roots(paths);
-    const bool restarted = (!stream_ || force_restart || roots != stream_roots_) &&
-                           replace_stream(std::move(roots));
-    if (!stream_) {
-      return;
-    }
-
+    const bool restarted = (force_restart || roots != stream_roots_) && replace_stream(std::move(roots));
     if (restarted) {
-      // Read after the new stream starts. If a link moved during registration,
-      // reconcile again with the roots from the latest resolution.
-      paths = resolve_watched_paths();
+      // Read after the new stream starts and recheck the native watch sets.
+      paths = resolve_watched_paths(paths);
       if (make_stream_roots(paths) != stream_roots_) {
         enqueue_to_dispatcher([this] {
           update_stream();
         });
       }
     }
+    update_vnode_watches(make_vnode_roots(paths));
+    ready_ = stream_ || !vnode_watches_.empty();
+    if (!ready()) {
+      return;
+    }
 
     for (size_t i = 0; i < paths.size(); ++i) {
-      const bool path_changed = i >= watched_paths_.size() || paths[i] != watched_paths_[i];
+      const bool path_changed = i >= watched_paths_.size() || !paths[i].same_resolution(watched_paths_[i]);
       bool matched = false;
       bool external_change = false;
       for (const auto& event : events) {
@@ -308,11 +330,26 @@ private:
     });
   }
 
+  struct directory_step {
+    std::filesystem::path path;
+    bool traversable;
+
+    bool operator==(const directory_step&) const = default;
+  };
+
   struct watched_path {
     std::filesystem::path target;
     std::vector<std::filesystem::path> links;
+    std::vector<directory_step> parent_steps;
+    std::filesystem::path unresolved_prefix;
+    bool waiting_for_link = false;
 
-    bool operator==(const watched_path&) const = default;
+    [[nodiscard]] bool same_resolution(const watched_path& other) const {
+      return target == other.target &&
+             links == other.links &&
+             parent_steps == other.parent_steps &&
+             waiting_for_link == other.waiting_for_link;
+    }
 
     [[nodiscard]] bool matches(const fs_event& event) const {
       const auto matches_path = [&](const std::filesystem::path& path) {
@@ -327,7 +364,7 @@ private:
                                                    kFSEventStreamEventFlagItemRemoved |
                                                    kFSEventStreamEventFlagItemRenamed)));
         if (scan_subtree) {
-          return std::ranges::mismatch(event.path, path).in1 == event.path.end();
+          return contains_path(event.path, path);
         }
         return path == event.path;
       };
@@ -335,6 +372,11 @@ private:
       return matches_path(target) || std::ranges::any_of(links, matches_path);
     }
   };
+
+  [[nodiscard]] static bool contains_path(const std::filesystem::path& ancestor,
+                                          const std::filesystem::path& path) {
+    return std::ranges::mismatch(ancestor, path).in1 == ancestor.end();
+  }
 
   [[nodiscard]] static watched_path resolve_watched_path(const std::string& file_path) {
     std::error_code error_code;
@@ -359,16 +401,25 @@ private:
         continue;
       }
       if (component == "..") {
-        // Monitor the resolved path after stepping back. For example,
-        // watching "bridge/../config" may miss changes to "bridge" itself,
-        // even if they make the original path inaccessible.
-        resolved_prefix = resolved_prefix.parent_path();
+        auto parent = resolved_prefix.parent_path();
+        if (parent != resolved_prefix) {
+          // The original path still needs this directory to traverse "..",
+          // even though the directory is absent from the resolved target.
+          const bool traversable = std::filesystem::is_directory(resolved_prefix / ".", error_code);
+          result.parent_steps.push_back({std::move(resolved_prefix), traversable});
+          resolved_prefix = std::move(parent);
+        }
         continue;
       }
 
       auto entry = resolved_prefix / component;
       const auto link_target = std::filesystem::read_symlink(entry, error_code);
       if (error_code) {
+        if (result.unresolved_prefix.empty() &&
+            (error_code == std::errc::no_such_file_or_directory ||
+             error_code == std::errc::not_a_directory)) {
+          result.unresolved_prefix = entry;
+        }
         resolved_prefix = std::move(entry);
         continue;
       }
@@ -394,38 +445,165 @@ private:
     return result;
   }
 
-  [[nodiscard]] std::vector<watched_path> resolve_watched_paths() const {
+  [[nodiscard]] std::vector<watched_path> resolve_watched_paths(const std::vector<watched_path>& previous_paths) const {
     std::vector<watched_path> paths;
     paths.reserve(parameters_.files.size());
-    for (const auto& file : parameters_.files) {
-      paths.push_back(resolve_watched_path(file));
+    for (size_t i = 0; i < parameters_.files.size(); ++i) {
+      auto path = resolve_watched_path(parameters_.files[i]);
+      if (i < previous_paths.size() && !path.unresolved_prefix.empty()) {
+        for (const auto& link : previous_paths[i].links) {
+          if (contains_path(path.unresolved_prefix, link)) {
+            // Keep watching a removed link's name until it reappears.
+            path.links.push_back(link);
+            path.waiting_for_link = true;
+          }
+        }
+      }
+      paths.push_back(std::move(path));
     }
     return paths;
   }
 
+  [[nodiscard]] static std::optional<std::string> find_existing_directory(std::filesystem::path directory) {
+    // Find an existing ancestor until the rest of the path is created.
+    while (!directory.empty()) {
+      std::error_code error_code;
+      if (std::filesystem::is_directory(directory, error_code)) {
+        return directory.string();
+      }
+      if (directory == directory.root_path()) {
+        break;
+      }
+      directory = directory.parent_path();
+    }
+    return std::nullopt;
+  }
+
   [[nodiscard]] static stream_directories make_stream_roots(const std::vector<watched_path>& paths) {
     stream_directories roots;
-    const auto add_parent = [&](const std::filesystem::path& entry) {
-      // Watch an existing ancestor until the rest of the path is created.
-      for (auto parent = entry.parent_path(); !parent.empty(); parent = parent.parent_path()) {
-        std::error_code error_code;
-        if (std::filesystem::is_directory(parent, error_code)) {
-          roots.insert(parent.string());
-          break;
-        }
-        if (parent == parent.root_path()) {
-          break;
-        }
-      }
-    };
-
     for (const auto& path : paths) {
-      add_parent(path.target);
-      for (const auto& link : path.links) {
-        add_parent(link);
+      if (!path.waiting_for_link) {
+        if (auto directory = find_existing_directory(path.target.parent_path())) {
+          roots.insert(std::move(*directory));
+        }
       }
     }
     return roots;
+  }
+
+  [[nodiscard]] static vnode_directories make_vnode_roots(const std::vector<watched_path>& paths) {
+    vnode_directories roots;
+    const auto add_root = [&](const std::filesystem::path& directory, bool watch_entries) {
+      if (auto root = find_existing_directory(directory)) {
+        auto& flags = roots[*root];
+        flags |= DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE;
+        // Entry changes matter for link parents and for ancestors waiting for
+        // a missing directory. Ordinary writes inside a traversed directory do not.
+        if (watch_entries || *root != directory) {
+          flags |= DISPATCH_VNODE_WRITE;
+        } else {
+          flags |= DISPATCH_VNODE_ATTRIB;
+        }
+      }
+    };
+    for (const auto& path : paths) {
+      for (const auto& link : path.links) {
+        add_root(link.parent_path(), true);
+      }
+      for (const auto& step : path.parent_steps) {
+        add_root(step.path, false);
+      }
+    }
+    return roots;
+  }
+
+  struct vnode_watch {
+    dispatch_source_t source{};
+    unsigned long flags{};
+
+    ~vnode_watch() {
+      if (source) {
+        dispatch_source_cancel(source);
+        dispatch_release(source);
+      }
+    }
+  };
+
+  void update_vnode_watches(const vnode_directories& roots) {
+    std::erase_if(vnode_watches_, [&](const auto& entry) {
+      const auto root = roots.find(entry.first);
+      return root == roots.end() || entry.second->flags != root->second;
+    });
+
+    for (const auto& [root, flags] : roots) {
+      if (vnode_watches_.contains(root)) {
+        continue;
+      }
+
+      const auto watched_root = root;
+      auto watch = std::make_shared<vnode_watch>();
+      auto fd = ::open(root.c_str(), O_EVTONLY | O_DIRECTORY | O_CLOEXEC);
+      if (fd < 0) {
+        const auto error = errno;
+        if (error == ENOENT || error == ENOTDIR) {
+          enqueue_to_dispatcher([this] {
+            update_stream();
+          });
+        } else {
+          enqueue_to_dispatcher([this, watched_root] {
+            error_occurred("Failed to open directory for vnode monitoring: " + watched_root);
+          });
+        }
+        continue;
+      }
+      auto source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE,
+                                           fd,
+                                           flags,
+                                           queue_);
+      if (!source) {
+        ::close(fd);
+        enqueue_to_dispatcher([this, watched_root] {
+          error_occurred("Failed to create vnode monitor for directory: " + watched_root);
+        });
+        continue;
+      }
+      watch->source = source;
+      watch->flags = flags;
+      dispatch_source_set_cancel_handler(source, ^{
+        ::close(fd);
+      });
+
+      // A cancelled watcher may still have work queued on either dispatcher.
+      // Check its lifetime again before using the monitor on either queue.
+      std::weak_ptr<vnode_watch> weak_watch = watch;
+      const auto update = [this, weak_watch, watched_root](bool invalidated) {
+        if (weak_watch.expired()) {
+          return;
+        }
+        enqueue_to_dispatcher([this, weak_watch, watched_root, invalidated] {
+          if (!weak_watch.expired()) {
+            if (invalidated) {
+              vnode_watches_.erase(watched_root);
+            }
+            update_stream();
+          }
+        });
+      };
+      dispatch_source_set_event_handler(source, ^{
+        update(dispatch_source_get_data(source) &
+               (DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE));
+      });
+      dispatch_source_set_registration_handler(source, ^{
+        // The directory may have been replaced between open and registration.
+        struct stat opened{}, current{};
+        update(::fstat(fd, &opened) != 0 ||
+               ::stat(watched_root.c_str(), &current) != 0 ||
+               opened.st_dev != current.st_dev ||
+               opened.st_ino != current.st_ino);
+      });
+      dispatch_activate(source);
+      vnode_watches_.emplace(root, std::move(watch));
+    }
   }
 
   void refresh_watched_file(const std::string& file_path,
@@ -477,6 +655,7 @@ private:
   std::atomic<bool> ready_{false};
   stream_directories stream_roots_;
   std::vector<watched_path> watched_paths_;
+  std::unordered_map<std::string, std::shared_ptr<vnode_watch>> vnode_watches_;
   std::unordered_map<std::string, file_body_ptr> file_bodies_;
 
   class impl {
