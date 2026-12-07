@@ -68,11 +68,14 @@ public:
     std::unreachable();
   }
 
+  // A read-only snapshot. An empty pointer means the file is unavailable.
+  using file_body_ptr = std::shared_ptr<const std::vector<uint8_t>>;
+
   // Signals (invoked from the dispatcher thread). Keep the connection
   // returned by connect() for as long as its callback should receive events.
 
   signal_slot::signal<void(const std::string& watched_file, availability availability)> watched_file_availability_changed;
-  signal_slot::signal<void(const std::string& changed_file_path, std::shared_ptr<std::vector<uint8_t>> changed_file_body)> file_changed;
+  signal_slot::signal<void(const std::string& changed_file_path, file_body_ptr changed_file_body)> file_changed;
   signal_slot::signal<void(const std::string&)> error_occurred;
 
   // Methods
@@ -118,6 +121,8 @@ public:
     });
   }
 
+  // Returns whether the FSEvents stream is running. Initial file notifications
+  // are delivered asynchronously after the stream starts.
   [[nodiscard]] bool ready() const noexcept {
     return ready_.load();
   }
@@ -375,7 +380,7 @@ private:
   }
 
   void emit_file_changed(const std::string& file_path,
-                         std::shared_ptr<std::vector<uint8_t>> changed_file_body) {
+                         file_body_ptr changed_file_body) {
     enqueue_to_dispatcher([this, file_path, changed_file_body] {
       file_changed(file_path,
                    changed_file_body);
@@ -474,10 +479,10 @@ private:
   }
 
   // This method is executed in the dispatcher thread.
-  [[nodiscard]] std::tuple<bool, std::shared_ptr<std::vector<uint8_t>>, std::optional<availability>> update_file_bodies(const std::string& file_path) {
-    std::shared_ptr<std::vector<uint8_t>> file_body;
+  [[nodiscard]] std::tuple<bool, file_body_ptr, std::optional<availability>> update_file_bodies(const std::string& file_path) {
+    file_body_ptr file_body;
     if (auto result = pqrs::filesystem::read_file(file_path, {.max_size = parameters_.max_file_size})) {
-      file_body = *result;
+      file_body = result->get();
     }
 
     auto it = file_bodies_.find(file_path);
@@ -515,7 +520,7 @@ private:
   //   "/Users/.../target/sub1/file1_2": "target/sub1/file1_2",
   // }
   std::unordered_map<std::string, std::string> stream_file_paths_;
-  std::unordered_map<std::string, std::shared_ptr<std::vector<uint8_t>>> file_bodies_;
+  std::unordered_map<std::string, file_body_ptr> file_bodies_;
 
   class impl {
   public:

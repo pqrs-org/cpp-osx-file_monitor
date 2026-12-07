@@ -1,6 +1,7 @@
 #include <atomic>
 #include <boost/ut.hpp>
 #include <chrono>
+#include <concepts>
 #include <condition_variable>
 #include <fstream>
 #include <future>
@@ -73,6 +74,8 @@ public:
 
     connections_.add(file_monitor_->file_changed.connect([&](auto&& changed_file_path,
                                                              auto&& changed_file_body) {
+      static_assert(std::same_as<decltype(*changed_file_body), const std::vector<uint8_t>&>);
+
       const auto to_optional_string = [](const auto& body) -> std::optional<std::string> {
         if (!body) {
           return std::nullopt;
