@@ -607,14 +607,14 @@ int main() {
       system("mv target.new target");
 
       expect(monitor.wait_until([&](const auto& state) {
-        return state.count >= 2 &&
+        return state.count >= 1 &&
                state.last_file_body1_1 == "1_1_6"s &&
                state.last_file_body1_2 == std::nullopt &&
                state.last_file_body2_1 == std::nullopt &&
                state.last_availability1_1 == pqrs::osx::file_monitor::availability::available;
       }));
 
-      expect(monitor.get_count() >= 2);
+      expect(monitor.get_count() >= 1);
       expect(monitor.get_last_file_body1_1() == "1_1_6"s);
       expect(monitor.get_last_file_body1_2() == std::nullopt);
       expect(monitor.get_last_file_body2_1() == std::nullopt);
@@ -788,6 +788,85 @@ int main() {
     }
 
     std::cout << std::endl;
+  };
+
+  "file aliases are monitored independently"_test = [] {
+    using namespace std::string_literals;
+    using availability = pqrs::osx::file_monitor::availability;
+
+    const auto target = "target/aliases/file"s;
+    const auto alias = "target/aliases/link"s;
+    std::filesystem::remove_all("target/aliases");
+    std::filesystem::create_directories("target/aliases");
+    std::ofstream(target) << "before";
+    std::filesystem::create_symlink("file", alias);
+
+    test_file_monitor monitor({.files = {target, alias}});
+    expect(monitor.get_last_file_body(target) == "before"s);
+    expect(monitor.get_last_file_body(alias) == "before"s);
+
+    system("/bin/echo -n after > target/aliases/file");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(target) == "after"s &&
+             state.get_last_file_body(alias) == "after"s;
+    }));
+
+    system("/bin/rm target/aliases/file");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(target) == availability::unavailable &&
+             state.get_last_availability(alias) == availability::unavailable;
+    }));
+  };
+
+  "removing a symlink invalidates its cached body"_test = [] {
+    using namespace std::string_literals;
+    using availability = pqrs::osx::file_monitor::availability;
+
+    const auto path = "target/link-removal/link"s;
+    std::filesystem::remove_all("target/link-removal");
+    std::filesystem::create_directories("target/link-removal");
+    std::ofstream("target/link-removal/file") << "contents";
+    std::filesystem::create_symlink("file", path);
+
+    test_file_monitor monitor({.files = {path}});
+    expect(monitor.get_last_file_body(path) == "contents"s);
+
+    system("/bin/rm target/link-removal/link");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(path) == availability::unavailable &&
+             state.last_file_bodies.contains(path) &&
+             !state.get_last_file_body(path);
+    }));
+    expect(std::filesystem::exists("target/link-removal/file"));
+    expect(monitor.wait_until_enqueued_file_body(path, std::nullopt));
+  };
+
+  "stream restart preserves unaffected files"_test = [] {
+    using namespace std::string_literals;
+    using availability = pqrs::osx::file_monitor::availability;
+
+    const auto stable = "target/restart/stable/file"s;
+    const auto moving = "target/restart/moving/file"s;
+    std::filesystem::remove_all("target/restart");
+    std::filesystem::create_directories("target/restart/stable");
+    std::filesystem::create_directories("target/restart/moving");
+    std::ofstream(stable) << "stable";
+    std::ofstream(moving) << "moving";
+
+    test_file_monitor monitor({.files = {stable, moving}});
+    expect(monitor.get_last_file_body(stable) == "stable"s);
+    expect(monitor.get_last_file_body(moving) == "moving"s);
+    monitor.clear_results();
+
+    const auto signal_count = monitor.get_signal_count();
+    system("/bin/mv target/restart/moving target/restart/moved");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(moving) == availability::unavailable &&
+             state.last_file_bodies.contains(moving) &&
+             !state.get_last_file_body(moving);
+    }));
+    expect(monitor.wait_for_no_signal(signal_count + 2));
+    expect(monitor.wait_until_enqueued_file_body(stable, "stable"s));
   };
 
   "file_size_limit"_test = [] {
