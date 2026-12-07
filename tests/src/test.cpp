@@ -925,33 +925,39 @@ int main() {
     }));
   };
 
-  "vnode watches survive removing a directory that contains a link"_test = [] {
+  "vnode watches survive moving a link parent or ancestor"_test = [] {
     using namespace std::string_literals;
     using availability = pqrs::osx::file_monitor::availability;
 
-    const auto path = "target/vnode-parent/source/config"s;
+    const auto path = "target/vnode-parent/container/source/config"s;
     std::filesystem::remove_all("target/vnode-parent");
-    std::filesystem::create_directories("target/vnode-parent/source");
+    std::filesystem::create_directories("target/vnode-parent/container/source");
     std::filesystem::create_directories("target/vnode-parent/destination");
     std::ofstream("target/vnode-parent/destination/config") << "before";
-    std::filesystem::create_symlink("../destination/config", path);
+    std::filesystem::create_symlink("../../destination/config", path);
 
     test_file_monitor monitor({.files = {path}});
     expect(monitor.get_last_file_body(path) == "before"s);
 
-    system("/bin/mv target/vnode-parent/source target/vnode-parent/moved");
-    expect(monitor.wait_until([&](const auto& state) {
-      return state.get_last_availability(path) == availability::unavailable &&
-             state.last_file_bodies.contains(path) &&
-             !state.get_last_file_body(path);
-    }));
-    expect(monitor.wait_until_ready());
+    for (const std::string directory : {"target/vnode-parent/container/source",
+                                        "target/vnode-parent/container"}) {
+      monitor.clear_results();
+      const auto moved = directory + ".moved";
+      std::filesystem::rename(directory, moved);
+      expect(monitor.wait_until([&](const auto& state) {
+        return state.get_last_availability(path) == availability::unavailable &&
+               state.last_file_bodies.contains(path) &&
+               !state.get_last_file_body(path);
+      }));
+      expect(monitor.wait_until_ready());
+      expect(monitor.wait_until_enqueued_file_body(path, std::nullopt));
 
-    system("/bin/mv target/vnode-parent/moved target/vnode-parent/source");
-    expect(monitor.wait_until([&](const auto& state) {
-      return state.get_last_file_body(path) == "before"s &&
-             state.get_last_availability(path) == availability::available;
-    }));
+      std::filesystem::rename(moved, directory);
+      expect(monitor.wait_until([&](const auto& state) {
+        return state.get_last_file_body(path) == "before"s &&
+               state.get_last_availability(path) == availability::available;
+      }));
+    }
 
     system("/bin/echo -n after > target/vnode-parent/destination/config");
     expect(monitor.wait_until([&](const auto& state) {

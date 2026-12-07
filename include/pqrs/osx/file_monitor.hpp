@@ -148,6 +148,7 @@ public:
 private:
   using stream_directories = std::unordered_set<std::string>;
   using vnode_directories = std::unordered_map<std::string, unsigned long>;
+  static constexpr unsigned long vnode_invalidation_flags = DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE;
 
   // Start the new stream before retiring the old one. If registration fails,
   // keep receiving events for the previous roots so a later event can retry.
@@ -496,13 +497,21 @@ private:
     const auto add_root = [&](const std::filesystem::path& directory, bool watch_entries) {
       if (auto root = find_existing_directory(directory)) {
         auto& flags = roots[*root];
-        flags |= DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE;
+        flags |= vnode_invalidation_flags;
         // Entry changes matter for link parents and for ancestors waiting for
         // a missing directory. Ordinary writes inside a traversed directory do not.
         if (watch_entries || *root != directory) {
           flags |= DISPATCH_VNODE_WRITE;
         } else {
           flags |= DISPATCH_VNODE_ATTRIB;
+        }
+
+        // Moving an ancestor can invalidate the path without renaming the
+        // directory's vnode. Watch the ancestors for invalidation only.
+        for (auto ancestor = std::filesystem::path(*root).parent_path();
+             ancestor != ancestor.root_path();
+             ancestor = ancestor.parent_path()) {
+          roots[ancestor.string()] |= vnode_invalidation_flags;
         }
       }
     };
@@ -583,15 +592,17 @@ private:
         enqueue_to_dispatcher([this, weak_watch, watched_root, invalidated] {
           if (!weak_watch.expired()) {
             if (invalidated) {
-              vnode_watches_.erase(watched_root);
+              const std::filesystem::path invalidated_root(watched_root);
+              std::erase_if(vnode_watches_, [&](const auto& watch) {
+                return contains_path(invalidated_root, std::filesystem::path(watch.first));
+              });
             }
             update_stream();
           }
         });
       };
       dispatch_source_set_event_handler(source, ^{
-        update(dispatch_source_get_data(source) &
-               (DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE));
+        update(dispatch_source_get_data(source) & vnode_invalidation_flags);
       });
       dispatch_source_set_registration_handler(source, ^{
         // The directory may have been replaced between open and registration.

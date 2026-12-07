@@ -1,24 +1,28 @@
-#include <csignal>
+#include <cstring>
 #include <iostream>
 #include <pqrs/environment_variable.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
 #include <pqrs/osx/file_monitor.hpp>
 #include <pqrs/signal_slot/scoped_connections.hpp>
-
-namespace {
-auto global_wait = pqrs::make_thread_wait();
-}
+#include <pthread.h>
+#include <signal.h>
 
 int main() {
-  std::signal(SIGINT, [](int) {
-    global_wait->notify();
-  });
+  sigset_t signals;
+  sigemptyset(&signals);
+  sigaddset(&signals, SIGINT);
+  // Block SIGINT before starting the dispatcher so its threads inherit the mask.
+  if (const auto error = pthread_sigmask(SIG_BLOCK, &signals, nullptr); error != 0) {
+    std::cerr << "Failed to block SIGINT: " << std::strerror(error) << std::endl;
+    return 1;
+  }
 
   auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
   auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(
       time_source,
       pqrs::osx::autorelease_pool::execute_with_autorelease_pool);
 
+  int exit_status = 0;
   if (auto home = pqrs::environment_variable::find("HOME")) {
     std::vector<std::string> target_files = {
         *home + "/.config/karabiner/karabiner.json",
@@ -54,13 +58,15 @@ int main() {
 
     file_monitor->async_start();
 
-    // ============================================================
-
-    global_wait->wait_notice();
+    int received_signal;
+    if (const auto error = sigwait(&signals, &received_signal); error != 0) {
+      std::cerr << "Failed to wait for SIGINT: " << std::strerror(error) << std::endl;
+      exit_status = 1;
+    }
   }
 
   dispatcher->terminate();
   dispatcher = nullptr;
 
-  return 0;
+  return exit_status;
 }
