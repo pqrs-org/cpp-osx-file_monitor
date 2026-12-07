@@ -3,6 +3,7 @@
 #include <pqrs/environment_variable.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
 #include <pqrs/osx/file_monitor.hpp>
+#include <pqrs/signal_slot/scoped_connections.hpp>
 
 namespace {
 auto global_wait = pqrs::make_thread_wait();
@@ -29,7 +30,7 @@ int main() {
                                                                       .max_file_size = 10 * 1024 * 1024,
                                                                   });
 
-    file_monitor->watched_file_availability_changed.connect([](auto&& watched_file, auto availability) {
+    const auto on_availability_changed = [](const auto& watched_file, auto availability) {
       std::cout << "watched_file_availability_changed: " << watched_file << " ";
       switch (availability) {
         case pqrs::osx::file_monitor::availability::unavailable:
@@ -40,25 +41,22 @@ int main() {
           break;
       }
       std::cout << std::endl;
-    });
+    };
 
-    file_monitor->file_changed.connect([](auto&& changed_file_path, auto&& changed_file_body) {
+    pqrs::signal_slot::scoped_connections connections;
+    connections.add(file_monitor->watched_file_availability_changed.connect(on_availability_changed));
+    connections.add(file_monitor->file_changed.connect([](const auto& changed_file_path, const auto&) {
       std::cout << "file_changed: " << changed_file_path << std::endl;
-    });
-
-    file_monitor->error_occurred.connect([](auto&& message) {
+    }));
+    connections.add(file_monitor->error_occurred.connect([](const auto& message) {
       std::cerr << "error_occurred: " << message << std::endl;
-    });
+    }));
 
     file_monitor->async_start();
 
     // ============================================================
 
     global_wait->wait_notice();
-
-    // ============================================================
-
-    file_monitor = nullptr;
   }
 
   dispatcher->terminate();

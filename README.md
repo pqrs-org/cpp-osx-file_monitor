@@ -9,12 +9,12 @@ A wrapper class of File System Events API.
 
 cpp-osx-file_monitor depends the following classes.
 
-- [Nod](https://github.com/fr00b0/nod)
 - [pqrs::cf::array](https://github.com/pqrs-org/cpp-cf-array)
 - [pqrs::cf::string](https://github.com/pqrs-org/cpp-cf-string)
 - [pqrs::dispatcher](https://github.com/pqrs-org/cpp-dispatcher)
 - [pqrs::filesystem](https://github.com/pqrs-org/cpp-filesystem)
 - [pqrs::gsl](https://github.com/pqrs-org/cpp-gsl)
+- [pqrs::signal_slot](https://github.com/pqrs-org/cpp-signal_slot)
 
 ## Install
 

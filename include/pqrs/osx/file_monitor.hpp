@@ -22,7 +22,6 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
-#include <nod/nod.hpp>
 #include <optional>
 #include <ostream>
 #include <pqrs/cf/array.hpp>
@@ -30,6 +29,7 @@
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/filesystem.hpp>
 #include <pqrs/gsl.hpp>
+#include <pqrs/signal_slot/signal.hpp>
 #include <string>
 #include <system_error>
 #include <tuple>
@@ -68,11 +68,12 @@ public:
     std::unreachable();
   }
 
-  // Signals (invoked from the dispatcher thread)
+  // Signals (invoked from the dispatcher thread). Keep the connection
+  // returned by connect() for as long as its callback should receive events.
 
-  nod::signal<void(const std::string& watched_file, availability availability)> watched_file_availability_changed;
-  nod::signal<void(const std::string& changed_file_path, std::shared_ptr<std::vector<uint8_t>> changed_file_body)> file_changed;
-  nod::signal<void(const std::string&)> error_occurred;
+  signal_slot::signal<void(const std::string& watched_file, availability availability)> watched_file_availability_changed;
+  signal_slot::signal<void(const std::string& changed_file_path, std::shared_ptr<std::vector<uint8_t>> changed_file_body)> file_changed;
+  signal_slot::signal<void(const std::string&)> error_occurred;
 
   // Methods
 
