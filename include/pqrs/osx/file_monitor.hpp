@@ -177,8 +177,7 @@ private:
                                       *directories,
                                       kFSEventStreamEventIdSinceNow,
                                       0.1, // 100 ms
-                                      kFSEventStreamCreateFlagWatchRoot |
-                                          kFSEventStreamCreateFlagMarkSelf |
+                                      kFSEventStreamCreateFlagMarkSelf |
                                           kFSEventStreamCreateFlagFileEvents);
     if (!stream) {
       enqueue_to_dispatcher([this] {
@@ -255,14 +254,18 @@ private:
   }
 
   // This method is executed in the dispatcher thread.
-  void update_stream(const std::vector<fs_event>& events = {}) {
+  void update_stream(const std::vector<fs_event>& events = {},
+                     const std::filesystem::path& invalidated_directory = {}) {
     const bool force_restart = std::ranges::any_of(events, [](const auto& event) {
       return event.flags & (kFSEventStreamEventFlagRootChanged |
                             kFSEventStreamEventFlagKernelDropped |
                             kFSEventStreamEventFlagUserDropped);
     });
     // FSEvents watches the resolved target's parent so writes and replacements
-    // are reported even when an editor replaces the target with a new file.
+    // still arrive when an editor replaces the target with a new file. Vnode
+    // watches detect moves and deletions of that directory and its ancestors.
+    // While the parent is missing, watch entries on the nearest existing
+    // ancestor with vnode and start FSEvents when the parent reappears.
     //
     // A symlink can be renamed, removed, or replaced in its own parent while
     // the target directory stays unchanged. Watch entries in the link's parent
@@ -275,7 +278,12 @@ private:
     // move the watch back to "bridge" when it reappears.
     auto paths = resolve_watched_paths(watched_paths_);
     auto roots = make_stream_roots(paths);
-    const bool restarted = (force_restart || roots != stream_roots_) && replace_stream(std::move(roots));
+    const bool stream_root_invalidated = !invalidated_directory.empty() &&
+                                         std::ranges::any_of(stream_roots_, [&](const auto& root) {
+                                           return contains_path(invalidated_directory, std::filesystem::path(root));
+                                         });
+    const bool restarted = (force_restart || stream_root_invalidated || roots != stream_roots_) &&
+                           replace_stream(std::move(roots));
     if (restarted) {
       // Read after the new stream starts and recheck the native watch sets.
       paths = resolve_watched_paths(paths);
@@ -483,10 +491,10 @@ private:
   [[nodiscard]] static stream_directories make_stream_roots(const std::vector<watched_path>& paths) {
     stream_directories roots;
     for (const auto& path : paths) {
-      if (!path.waiting_for_link) {
-        if (auto directory = find_existing_directory(path.target.parent_path())) {
-          roots.insert(std::move(*directory));
-        }
+      const auto parent = path.target.parent_path();
+      std::error_code error_code;
+      if (!path.waiting_for_link && std::filesystem::is_directory(parent, error_code)) {
+        roots.insert(parent.string());
       }
     }
     return roots;
@@ -516,6 +524,9 @@ private:
       }
     };
     for (const auto& path : paths) {
+      if (!path.waiting_for_link) {
+        add_root(path.target.parent_path(), false);
+      }
       for (const auto& link : path.links) {
         add_root(link.parent_path(), true);
       }
@@ -551,6 +562,9 @@ private:
 
       const auto watched_root = root;
       auto watch = std::make_shared<vnode_watch>();
+      // Vnode monitoring requires permission to open the directory itself.
+      // Search permission alone may allow access to a named file but is
+      // insufficient to watch its parent when open returns EACCES.
       auto fd = ::open(root.c_str(), O_EVTONLY | O_DIRECTORY | O_CLOEXEC);
       if (fd < 0) {
         const auto error = errno;
@@ -596,8 +610,10 @@ private:
               std::erase_if(vnode_watches_, [&](const auto& watch) {
                 return contains_path(invalidated_root, std::filesystem::path(watch.first));
               });
+              update_stream({}, invalidated_root);
+            } else {
+              update_stream();
             }
-            update_stream();
           }
         });
       };

@@ -894,6 +894,45 @@ int main() {
     }));
   };
 
+  "file monitoring follows a previously missing parent directory"_test = [] {
+    using namespace std::string_literals;
+    using availability = pqrs::osx::file_monitor::availability;
+
+    const auto path = "target/vnode-target/outer/inner/config"s;
+    std::filesystem::remove_all("target/vnode-target");
+    std::filesystem::create_directories("target/vnode-target");
+
+    test_file_monitor monitor({.files = {path}});
+    expect(monitor.wait_until_ready());
+    expect(monitor.get_snapshot().last_file_bodies.contains(path));
+    expect(!monitor.get_last_file_body(path));
+
+    std::filesystem::create_directories("target/vnode-target/staging/inner");
+    std::ofstream("target/vnode-target/staging/inner/config") << "before";
+    std::filesystem::rename("target/vnode-target/staging", "target/vnode-target/outer");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(path) == availability::available &&
+             state.get_last_file_body(path) == "before"s;
+    }));
+
+    system("/bin/echo -n after > target/vnode-target/outer/inner/config");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "after"s;
+    }));
+
+    std::filesystem::rename("target/vnode-target/outer", "target/vnode-target/moved");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(path) == availability::unavailable &&
+             !state.get_last_file_body(path);
+    }));
+
+    std::filesystem::rename("target/vnode-target/moved", "target/vnode-target/outer");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(path) == availability::available &&
+             state.get_last_file_body(path) == "after"s;
+    }));
+  };
+
   "parent traversal tracks removal and recreation of an intermediate directory"_test = [] {
     using namespace std::string_literals;
     using availability = pqrs::osx::file_monitor::availability;

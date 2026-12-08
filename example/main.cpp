@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <cstring>
 #include <iostream>
 #include <pqrs/environment_variable.hpp>
@@ -14,6 +15,17 @@ int main() {
   // Block SIGINT before starting the dispatcher so its threads inherit the mask.
   if (const auto error = pthread_sigmask(SIG_BLOCK, &signals, nullptr); error != 0) {
     std::cerr << "Failed to block SIGINT: " << std::strerror(error) << std::endl;
+    return 1;
+  }
+
+  // Discarding SIGINT keeps sigwait from receiving it. Restore the default
+  // disposition after blocking SIGINT in case the parent ignored it.
+  struct sigaction action{};
+  action.sa_handler = SIG_DFL;
+  sigemptyset(&action.sa_mask);
+  if (sigaction(SIGINT, &action, nullptr) != 0) {
+    const auto error = errno;
+    std::cerr << "Failed to restore the default SIGINT disposition: " << std::strerror(error) << std::endl;
     return 1;
   }
 
