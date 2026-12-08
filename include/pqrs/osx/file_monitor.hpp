@@ -20,7 +20,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <fcntl.h>
 #include <filesystem>
 #include <functional>
@@ -32,6 +31,7 @@
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/filesystem.hpp>
 #include <pqrs/gsl.hpp>
+#include <pqrs/osx/file_monitor/impl/watched_path.hpp>
 #include <pqrs/signal_slot/scoped_connection.hpp>
 #include <pqrs/signal_slot/signal.hpp>
 #include <string>
@@ -199,6 +199,7 @@ private:
   using notification = std::variant<file_availability_notification, file_change_notification, error_notification>;
   signal_slot::signal<void(const notification&)> notifications_;
 
+  using watched_path = file_monitor_impl::watched_path;
   using stream_directories = std::unordered_set<std::string>;
   using vnode_directories = std::unordered_map<std::string, unsigned long>;
   static constexpr unsigned long vnode_invalidation_flags = DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE;
@@ -286,7 +287,7 @@ private:
 
     for (const auto& root : roots) {
       const bool invalidated = directory_event && directory_event->invalidated &&
-                               contains_path(directory_event->directory, std::filesystem::path(root));
+                               file_monitor_impl::contains_path(directory_event->directory, std::filesystem::path(root));
       const auto [entry, inserted] = streams_.try_emplace(root, nullptr);
       if (!inserted && root != root_to_restart && !invalidated) {
         continue;
@@ -496,66 +497,34 @@ private:
     });
   }
 
-  struct directory_step {
-    std::filesystem::path path;
-    bool traversable;
+  [[nodiscard]] static bool matches_file_event(const watched_path& watched,
+                                               const fs_event& event) {
+    const auto matches_path = [&](const std::filesystem::path& path) {
+      if (path.empty()) {
+        return false;
+      }
+      // An entire directory can be moved into place with its files already
+      // present. FSEvents may report only the directory in that case.
+      const bool scan_subtree = (event.flags & kFSEventStreamEventFlagMustScanSubDirs) ||
+                                ((event.flags & kFSEventStreamEventFlagItemIsDir) &&
+                                 (event.flags & (kFSEventStreamEventFlagItemCreated |
+                                                 kFSEventStreamEventFlagItemRemoved |
+                                                 kFSEventStreamEventFlagItemRenamed)));
+      if (scan_subtree) {
+        return file_monitor_impl::contains_path(event.path, path);
+      }
+      return path == event.path;
+    };
 
-    bool operator==(const directory_step&) const = default;
-  };
-
-  struct watched_path {
-    std::filesystem::path target;
-    std::vector<std::filesystem::path> links;
-    std::vector<directory_step> parent_steps;
-    std::filesystem::path unresolved_prefix;
-    bool waiting_for_link = false;
-
-    [[nodiscard]] bool same_resolution(const watched_path& other) const {
-      return target == other.target &&
-             links == other.links &&
-             parent_steps == other.parent_steps &&
-             waiting_for_link == other.waiting_for_link;
-    }
-
-    [[nodiscard]] bool passes_through(const std::filesystem::path& directory) const {
-      const auto under_directory = [&](const auto& path) {
-        return contains_path(directory, path);
-      };
-      return under_directory(target) ||
-             std::ranges::any_of(links, under_directory) ||
-             std::ranges::any_of(parent_steps, [&](const auto& step) {
-               return under_directory(step.path);
-             });
-    }
-
-    [[nodiscard]] bool matches(const fs_event& event) const {
-      const auto matches_path = [&](const std::filesystem::path& path) {
-        if (path.empty()) {
-          return false;
-        }
-        // An entire directory can be moved into place with its files already
-        // present. FSEvents may report only the directory in that case.
-        const bool scan_subtree = (event.flags & kFSEventStreamEventFlagMustScanSubDirs) ||
-                                  ((event.flags & kFSEventStreamEventFlagItemIsDir) &&
-                                   (event.flags & (kFSEventStreamEventFlagItemCreated |
-                                                   kFSEventStreamEventFlagItemRemoved |
-                                                   kFSEventStreamEventFlagItemRenamed)));
-        if (scan_subtree) {
-          return contains_path(event.path, path);
-        }
-        return path == event.path;
-      };
-
-      return matches_path(target) || std::ranges::any_of(links, matches_path);
-    }
-  };
+    return matches_path(watched.target) || std::ranges::any_of(watched.links, matches_path);
+  }
 
   [[nodiscard]] static file_event_kind classify_file_events(const std::vector<fs_event>& events,
                                                             const watched_path& path,
                                                             const watched_path* previous) {
     auto kind = file_event_kind::none;
     for (const auto& event : events) {
-      if (!path.matches(event) && !(previous && previous->matches(event))) {
+      if (!matches_file_event(path, event) && !(previous && matches_file_event(*previous, event))) {
         continue;
       }
 
@@ -578,86 +547,14 @@ private:
     return kind;
   }
 
-  [[nodiscard]] static bool contains_path(const std::filesystem::path& ancestor,
-                                          const std::filesystem::path& path) {
-    return std::ranges::mismatch(ancestor, path).in1 == ancestor.end();
-  }
-
-  [[nodiscard]] static watched_path resolve_watched_path(const std::string& file_path) {
-    std::error_code error_code;
-    const auto absolute_path = std::filesystem::absolute(file_path, error_code);
-    if (error_code || file_path.empty()) {
-      return {};
-    }
-
-    watched_path result;
-    auto resolved_prefix = absolute_path.root_path();
-    const auto input_components = absolute_path.relative_path();
-    std::deque<std::filesystem::path> remaining_components(input_components.begin(), input_components.end());
-
-    // Resolve each link separately so we can watch every link entry, including
-    // directory links and chains whose final target does not yet exist.
-    constexpr size_t max_symlink_hops = 40;
-    while (!remaining_components.empty()) {
-      auto component = std::move(remaining_components.front());
-      remaining_components.pop_front();
-
-      if (component == ".") {
-        continue;
-      }
-      if (component == "..") {
-        auto parent = resolved_prefix.parent_path();
-        if (parent != resolved_prefix) {
-          // The original path still needs this directory to traverse "..",
-          // even though the directory is absent from the resolved target.
-          const bool traversable = std::filesystem::is_directory(resolved_prefix / ".", error_code);
-          result.parent_steps.push_back({std::move(resolved_prefix), traversable});
-          resolved_prefix = std::move(parent);
-        }
-        continue;
-      }
-
-      auto entry = resolved_prefix / component;
-      const auto link_target = std::filesystem::read_symlink(entry, error_code);
-      if (error_code) {
-        if (result.unresolved_prefix.empty() &&
-            (error_code == std::errc::no_such_file_or_directory ||
-             error_code == std::errc::not_a_directory)) {
-          result.unresolved_prefix = entry;
-        }
-        resolved_prefix = std::move(entry);
-        continue;
-      }
-
-      if (result.links.size() == max_symlink_hops) {
-        return result;
-      }
-      result.links.push_back(std::move(entry));
-      // Relative links keep the current parent as their starting point.
-      if (link_target.is_absolute()) {
-        resolved_prefix = link_target.root_path();
-      }
-      const auto target_components = link_target.relative_path();
-      remaining_components.insert(remaining_components.begin(),
-                                  target_components.begin(),
-                                  target_components.end());
-    }
-
-    // Use the filesystem spelling for an existing target, including on volumes
-    // where paths are case-insensitive.
-    auto canonical = std::filesystem::canonical(resolved_prefix, error_code);
-    result.target = error_code ? std::move(resolved_prefix) : std::move(canonical);
-    return result;
-  }
-
   [[nodiscard]] std::vector<watched_path> resolve_watched_paths(const std::vector<watched_path>& previous_paths) const {
     std::vector<watched_path> paths;
     paths.reserve(parameters_.files.size());
     for (size_t i = 0; i < parameters_.files.size(); ++i) {
-      auto path = resolve_watched_path(parameters_.files[i]);
+      auto path = file_monitor_impl::resolve_watched_path(parameters_.files[i]);
       if (i < previous_paths.size() && !path.unresolved_prefix.empty()) {
         for (const auto& link : previous_paths[i].links) {
-          if (contains_path(path.unresolved_prefix, link)) {
+          if (file_monitor_impl::contains_path(path.unresolved_prefix, link)) {
             // Keep watching a removed link's name until it reappears.
             path.links.push_back(link);
             path.waiting_for_link = true;
@@ -800,7 +697,7 @@ private:
             const std::filesystem::path directory(watched_root);
             if (invalidated) {
               std::erase_if(vnode_watches_, [&](const auto& watch) {
-                return contains_path(directory, std::filesystem::path(watch.first));
+                return file_monitor_impl::contains_path(directory, std::filesystem::path(watch.first));
               });
             }
             update_stream({}, vnode_event{directory, invalidated, attributes_changed});
@@ -841,7 +738,7 @@ private:
       file_body = result->get();
     }
 
-    if (!emit_body_signal && resolve_watched_path(file_path).target != expected_target) {
+    if (!emit_body_signal && file_monitor_impl::resolve_watched_path(file_path).target != expected_target) {
       // The notification decision applies to the target resolved before this
       // read. Reevaluate if the path now leads to a different file.
       enqueue_to_dispatcher([this] {
