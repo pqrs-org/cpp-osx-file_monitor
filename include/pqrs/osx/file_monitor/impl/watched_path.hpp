@@ -19,27 +19,61 @@ namespace pqrs::osx::file_monitor_impl {
   return std::ranges::mismatch(ancestor, path).in1 == ancestor.end();
 }
 
+// Records a directory the original path must enter before following "..".
+// For "bridge/../config", removing "bridge" makes the original path
+// unavailable even though the resolved target is still "config". Keep the
+// directory for vnode monitoring and compare its traversability between
+// resolutions to detect removal and recreation.
 struct directory_step {
   std::filesystem::path path;
+  // For "bridge/../config", check whether "bridge/." is a directory.
+  // If this value differs from the previous resolution, reread the file
+  // even when the resolved target is unchanged.
   bool traversable;
 
   bool operator==(const directory_step&) const = default;
 };
 
+// Records the current target and the entries the original path depends on.
+// The target's parent anchors FSEvents. The symlink entries and ".." steps
+// identify where vnode watches are needed to detect changes in resolution.
 struct watched_path {
   std::filesystem::path target;
+  // Store the paths of the symlink entries themselves so vnode watches on
+  // their parents can detect when a link is replaced or retargeted.
+  // If a link temporarily disappears, the monitor carries its path forward
+  // from the previous resolution so it can detect when the link reappears.
   std::vector<std::filesystem::path> links;
   std::vector<directory_step> parent_steps;
+  // The first missing or non-directory component helps the monitor retain
+  // previously resolved links below that point while the path is unavailable.
   std::filesystem::path unresolved_prefix;
+  // Set by the monitor when it retains a missing link from the previous
+  // resolution. Wait for the link to return before using the target as a
+  // basis for file monitoring.
   bool waiting_for_link = false;
 
+  // Compare the parts of the resolution that can trigger a reread. The
+  // original path can become unavailable or recover while the target stays
+  // the same, for example when a directory needed for ".." is recreated.
+  // unresolved_prefix helps carry forward missing links during resolution.
+  // Compare the resulting links and waiting_for_link state here.
+  // The prefix alone does not trigger a reread. For "a/b/config",
+  // creating "a" moves the unresolved prefix from "a" to "a/b",
+  // while the file remains unavailable. Vnode watches move to the
+  // nearest existing directory independently of this comparison.
   [[nodiscard]] bool same_resolution(const watched_path& other) const {
+    // Changes to unresolved_prefix alone do not trigger a reread.
     return target == other.target &&
            links == other.links &&
            parent_steps == other.parent_steps &&
            waiting_for_link == other.waiting_for_link;
   }
 
+  // Check whether the directory is or contains the target, a symlink entry,
+  // or a directory needed for "..". A permission change there can affect
+  // readability even when path resolution is unchanged, so the monitor
+  // uses this check to decide whether to refresh file availability.
   [[nodiscard]] bool passes_through(const std::filesystem::path& directory) const {
     const auto under_directory = [&](const auto& path) {
       return contains_path(directory, path);
