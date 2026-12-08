@@ -603,21 +603,20 @@ private:
     const auto add_root = [&](const std::filesystem::path& directory, bool watch_entries) {
       if (auto root = find_existing_directory(directory)) {
         auto& flags = roots[*root];
-        flags |= vnode_invalidation_flags;
+        flags |= vnode_invalidation_flags | DISPATCH_VNODE_ATTRIB;
         // Entry changes matter for link parents and for ancestors waiting for
         // a missing directory. Ordinary writes inside a traversed directory do not.
         if (watch_entries || *root != directory) {
           flags |= DISPATCH_VNODE_WRITE;
-        } else {
-          flags |= DISPATCH_VNODE_ATTRIB;
         }
 
         // Moving an ancestor can invalidate the path without renaming the
-        // directory's vnode. Watch the ancestors for invalidation only.
+        // directory's vnode. Losing search permission on an ancestor can also
+        // make the file unreadable without changing its resolved path.
         for (auto ancestor = std::filesystem::path(*root).parent_path();
              ancestor != ancestor.root_path();
              ancestor = ancestor.parent_path()) {
-          roots[ancestor.string()] |= vnode_invalidation_flags;
+          roots[ancestor.string()] |= vnode_invalidation_flags | DISPATCH_VNODE_ATTRIB;
         }
       }
     };

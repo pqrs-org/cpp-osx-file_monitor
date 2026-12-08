@@ -959,7 +959,7 @@ int main() {
     }));
   };
 
-  "parent directory permissions affect watched file availability"_test = [] {
+  "ancestor directory permissions affect watched file availability"_test = [] {
     using namespace std::string_literals;
     using availability = pqrs::osx::file_monitor::availability;
     using perms = std::filesystem::perms;
@@ -969,33 +969,36 @@ int main() {
       return;
     }
 
-    const auto directory = "target/parent-permissions"s;
-    const auto path = directory + "/config";
-    std::filesystem::remove_all(directory);
-    std::filesystem::create_directories(directory);
+    const auto ancestor = "target/ancestor-permissions"s;
+    const auto parent = ancestor + "/parent";
+    const auto path = parent + "/config";
+    std::filesystem::remove_all(ancestor);
+    std::filesystem::create_directories(parent);
     std::ofstream(path) << "contents";
 
     test_file_monitor monitor({.files = {path}});
     expect(monitor.get_last_file_body(path) == "contents"s);
     expect(monitor.get_last_availability(path) == availability::available);
-    monitor.clear_results();
+    for (const auto& directory : {parent, ancestor}) {
+      monitor.clear_results();
 
-    std::filesystem::permissions(directory, perms::owner_read | perms::owner_write);
-    expect(!std::ifstream(path).is_open());
-    expect(monitor.wait_until([&](const auto& state) {
-      return state.get_last_availability(path) == availability::unavailable &&
-             state.last_file_bodies.contains(path) &&
-             !state.get_last_file_body(path);
-    }));
-    expect(monitor.wait_until_enqueued_file_body(path, std::nullopt));
-    monitor.clear_results();
+      std::filesystem::permissions(directory, perms::owner_read | perms::owner_write);
+      expect(!std::ifstream(path).is_open());
+      expect(monitor.wait_until([&](const auto& state) {
+        return state.get_last_availability(path) == availability::unavailable &&
+               state.last_file_bodies.contains(path) &&
+               !state.get_last_file_body(path);
+      }));
+      expect(monitor.wait_until_enqueued_file_body(path, std::nullopt));
+      monitor.clear_results();
 
-    std::filesystem::permissions(directory, perms::owner_all);
-    expect(monitor.wait_until([&](const auto& state) {
-      return state.get_last_availability(path) == availability::available &&
-             state.get_last_file_body(path) == "contents"s;
-    }));
-    expect(monitor.wait_until_enqueued_file_body(path, "contents"s));
+      std::filesystem::permissions(directory, perms::owner_all);
+      expect(monitor.wait_until([&](const auto& state) {
+        return state.get_last_availability(path) == availability::available &&
+               state.get_last_file_body(path) == "contents"s;
+      }));
+      expect(monitor.wait_until_enqueued_file_body(path, "contents"s));
+    }
   };
 
   "parent attribute changes preserve FSEvents content notifications"_test = [] {
