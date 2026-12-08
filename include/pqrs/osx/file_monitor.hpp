@@ -261,21 +261,41 @@ private:
                             kFSEventStreamEventFlagKernelDropped |
                             kFSEventStreamEventFlagUserDropped);
     });
-    // FSEvents watches the resolved target's parent so writes and replacements
-    // still arrive when an editor replaces the target with a new file. Vnode
-    // watches detect moves and deletions of that directory and its ancestors.
-    // While the parent is missing, watch entries on the nearest existing
-    // ancestor with vnode and start FSEvents when the parent reappears.
+
+    // Use FSEvents for file changes. Register the resolved target's existing
+    // parent so writes and atomic replacements are reported at the same path,
+    // even when the file's inode changes.
     //
-    // A symlink can be renamed, removed, or replaced in its own parent while
-    // the target directory stays unchanged. Watch entries in the link's parent
-    // with vnode notifications. For example, adding "/tmp"'s parent to FSEvents
-    // would recursively watch "/", instead of just detecting changes to the link.
+    // The target's parent and its ancestors also need to be watched. Moving or
+    // removing an ancestor can make the original path inaccessible while the
+    // target file still exists.
     //
-    // "bridge/../config" still requires "bridge" to be traversable. Watch
-    // "bridge" itself with vnode notifications while it exists. If it
-    // disappears, watch entries in the nearest existing ancestor and
-    // move the watch back to "bridge" when it reappears.
+    // FSEvents watches recursively. Registering an ancestor would bring
+    // unrelated subtrees into scope and can generate large volumes of file
+    // events. Use vnode watches for directory moves, removals, and direct entry
+    // changes, keeping FSEvents roots scoped to resolved target parents.
+    //
+    // A vnode watch follows the open filesystem object. Watching each file this
+    // way would require a descriptor per file and reopening it after an atomic
+    // replacement. A single FSEvents stream can serve multiple files and report
+    // updates at their paths even when the underlying file objects change.
+    //
+    // While the target parent is missing, watch direct entry changes in the
+    // nearest existing ancestor. Move that watch closer as directories appear
+    // and start FSEvents once the target parent exists. When an ancestor moves,
+    // reopen the vnode watches below it and restart any affected FSEvents stream
+    // even if its root path strings stay the same.
+    //
+    // Watch direct entry changes in each symlink's parent to detect replacement
+    // of the link itself. For "/tmp", a vnode watch on "/" sees these entry
+    // changes and avoids a recursive FSEvents watch on "/". For "bridge/../config",
+    // also watch "bridge" itself because the original path must still traverse
+    // it. When it disappears, watch the nearest existing ancestor for its return.
+    //
+    // Vnode monitoring requires permission to open the directory with O_EVTONLY.
+    // A file can be readable by name even if opening its parent returns EACCES.
+    // Report that failure through error_occurred and keep any other watches
+    // active. FSEvents stays scoped to resolved target parents.
     auto paths = resolve_watched_paths(watched_paths_);
     auto roots = make_stream_roots(paths);
     const bool stream_root_invalidated = !invalidated_directory.empty() &&
