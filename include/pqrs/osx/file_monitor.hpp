@@ -25,7 +25,6 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <ostream>
 #include <pqrs/cf/array.hpp>
@@ -118,32 +117,23 @@ public:
   file_monitor(std::weak_ptr<dispatcher::dispatcher> weak_dispatcher,
                const parameters& parameters) : dispatcher_client(weak_dispatcher),
                                                parameters_(parameters) {
-    dispatcher_client_constructor_exception_guard_.initialize(
-        [&] {
-          queue_ = dispatch_queue_create("org.pqrs.osx.file_monitor", DISPATCH_QUEUE_SERIAL);
-          try {
-            // The manager serializes access internally. Keep allocation failures on
-            // the constructing thread instead of unwinding through a GCD block.
-            impl::file_monitors_manager::insert(this);
-          } catch (...) {
-            dispatch_release(queue_);
-            throw;
-          }
-        });
+    queue_ = dispatch_queue_create("org.pqrs.osx.file_monitor", DISPATCH_QUEUE_SERIAL);
+    dispatcher_client_constructor_exception_guard_.initialize();
   }
 
   ~file_monitor() override {
-    // Stop dispatcher work first so no queued dispatcher task can access `this`
-    // while we tear down the FSEvent stream on `queue_`.
+    // Detach first to finish any running dispatcher work and reject new work
+    // from native callbacks while their watchers are being retired.
     detach_from_dispatcher();
 
-    // Retire the native watchers on their queue after detaching from the dispatcher.
+    // FSEvents callbacks use this same serial queue and carry `this` as their
+    // context. Invalidate the streams here so callbacks already running finish
+    // before the streams are unscheduled and the monitor is destroyed.
     dispatch_sync(queue_, ^{
       vnode_watches_.clear();
       for (const auto& [root, stream] : streams_) {
         release_stream(stream, true);
       }
-      impl::file_monitors_manager::erase(this);
     });
 
     dispatch_release(queue_);
@@ -319,10 +309,6 @@ private:
                                      const FSEventStreamEventId event_ids[]) {
     auto self = reinterpret_cast<file_monitor*>(client_callback_info);
     if (!self) {
-      return;
-    }
-
-    if (!impl::file_monitors_manager::alive(self)) {
       return;
     }
 
@@ -891,10 +877,5 @@ private:
   std::vector<watched_path> watched_paths_;
   std::unordered_map<std::string, std::shared_ptr<vnode_watch>> vnode_watches_;
   std::unordered_map<std::string, file_body_ptr> file_bodies_;
-
-  class impl {
-  public:
-#include "file_monitor/impl/file_monitors_manager.hpp"
-  };
 };
 } // namespace pqrs::osx
