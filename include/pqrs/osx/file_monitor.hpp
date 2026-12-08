@@ -338,6 +338,13 @@ private:
     });
   }
 
+  // Recheck the current watch state after the current update finishes.
+  void enqueue_stream_update_retry() {
+    enqueue_to_dispatcher([this] {
+      update_stream();
+    });
+  }
+
   // This method is executed in the dispatcher thread.
   void update_stream(const std::vector<fs_event>& events = {},
                      const std::optional<vnode_event>& directory_event = std::nullopt,
@@ -408,9 +415,7 @@ private:
       // streams again if their roots no longer match the current resolution.
       paths = resolve_watched_paths(paths);
       if (make_stream_roots(paths) != roots) {
-        enqueue_to_dispatcher([this] {
-          update_stream();
-        });
+        enqueue_stream_update_retry();
       }
     }
     update_vnode_watches(make_vnode_roots(paths));
@@ -662,9 +667,9 @@ private:
       if (fd < 0) {
         const auto error = errno;
         if (error == ENOENT || error == ENOTDIR) {
-          enqueue_to_dispatcher([this] {
-            update_stream();
-          });
+          // The directory disappeared or stopped being a directory
+          // between choosing a vnode root and opening it.
+          enqueue_stream_update_retry();
         } else {
           emit_error("Failed to open directory for vnode monitoring: " + watched_root);
         }
@@ -741,9 +746,7 @@ private:
     if (!emit_body_signal && file_monitor_impl::resolve_watched_path(file_path).target != expected_target) {
       // The notification decision applies to the target resolved before this
       // read. Reevaluate if the path now leads to a different file.
-      enqueue_to_dispatcher([this] {
-        update_stream();
-      });
+      enqueue_stream_update_retry();
       return;
     }
 
