@@ -23,6 +23,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -32,6 +33,7 @@
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/filesystem.hpp>
 #include <pqrs/gsl.hpp>
+#include <pqrs/signal_slot/scoped_connection.hpp>
 #include <pqrs/signal_slot/signal.hpp>
 #include <string>
 #include <sys/stat.h>
@@ -42,6 +44,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace pqrs::osx {
@@ -77,12 +80,35 @@ public:
   // A read-only snapshot. An empty pointer means the file is unavailable.
   using file_body_ptr = std::shared_ptr<const std::vector<uint8_t>>;
 
-  // Signals (invoked from the dispatcher thread). Keep the connection
-  // returned by connect() for as long as its callback should receive events.
+  struct handlers final {
+    std::function<void(const std::string& watched_file, availability value)> watched_file_availability_changed{};
+    std::function<void(const std::string& changed_file_path, file_body_ptr changed_file_body)> file_changed{};
+    std::function<void(const std::string& message)> error_occurred{};
+  };
 
-  signal_slot::signal<void(const std::string& watched_file, availability availability)> watched_file_availability_changed;
-  signal_slot::signal<void(const std::string& changed_file_path, file_body_ptr changed_file_body)> file_changed;
-  signal_slot::signal<void(const std::string&)> error_occurred;
+  // Omitted handlers are ignored. Handlers run on the dispatcher thread.
+  // Lvalues are copied. Rvalues are cleared when their handlers are taken.
+  // Keep the connection while notifications are needed and reset or destroy
+  // it outside its callbacks.
+  [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) {
+    return connect(handlers(callbacks));
+  }
+
+  [[nodiscard]] signal_slot::scoped_connection connect(handlers&& callbacks) {
+    if (!callbacks.watched_file_availability_changed &&
+        !callbacks.file_changed &&
+        !callbacks.error_occurred) {
+      return {};
+    }
+
+    handlers stored;
+    stored.watched_file_availability_changed.swap(callbacks.watched_file_availability_changed);
+    stored.file_changed.swap(callbacks.file_changed);
+    stored.error_occurred.swap(callbacks.error_occurred);
+    return notifications_.connect([callbacks = std::move(stored)](const notification& event) {
+      std::visit([&](const auto& payload) { payload.deliver(callbacks); }, event);
+    });
+  }
 
   // Methods
 
@@ -136,16 +162,48 @@ public:
     enqueue_to_dispatcher([this, file_path] {
       if (auto it = file_bodies_.find(file_path);
           it != std::end(file_bodies_)) {
-        auto changed_file_body = it->second;
-        enqueue_to_dispatcher([this, file_path, changed_file_body] {
-          file_changed(file_path,
-                       changed_file_body);
-        });
+        emit_file_changed(file_path, it->second);
       }
     });
   }
 
 private:
+  struct file_availability_notification {
+    const std::string& path;
+    availability value;
+
+    void deliver(const handlers& callbacks) const {
+      if (callbacks.watched_file_availability_changed) {
+        callbacks.watched_file_availability_changed(path, value);
+      }
+    }
+  };
+
+  struct file_change_notification {
+    const std::string& path;
+    const file_body_ptr& body;
+
+    void deliver(const handlers& callbacks) const {
+      if (callbacks.file_changed) {
+        callbacks.file_changed(path, body);
+      }
+    }
+  };
+
+  struct error_notification {
+    const std::string& message;
+
+    void deliver(const handlers& callbacks) const {
+      if (callbacks.error_occurred) {
+        callbacks.error_occurred(message);
+      }
+    }
+  };
+
+  // Notifications borrow their values for synchronous delivery on the dispatcher.
+  using notification = std::variant<file_availability_notification, file_change_notification, error_notification>;
+  signal_slot::signal<void(const notification&)> notifications_;
+
   using stream_directories = std::unordered_set<std::string>;
   using vnode_directories = std::unordered_map<std::string, unsigned long>;
   static constexpr unsigned long vnode_invalidation_flags = DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE;
@@ -180,18 +238,14 @@ private:
                                       kFSEventStreamCreateFlagMarkSelf |
                                           kFSEventStreamCreateFlagFileEvents);
     if (!stream) {
-      enqueue_to_dispatcher([this] {
-        error_occurred("FSEventStreamCreate is failed.");
-      });
+      emit_error("FSEventStreamCreate is failed.");
       return false;
     }
 
     FSEventStreamSetDispatchQueue(stream, queue_);
     if (!FSEventStreamStart(stream)) {
       release_stream(stream, false);
-      enqueue_to_dispatcher([this] {
-        error_occurred("FSEventStreamStart is failed.");
-      });
+      emit_error("FSEventStreamStart is failed.");
       return false;
     }
 
@@ -352,16 +406,20 @@ private:
   void emit_file_changed(const std::string& file_path,
                          file_body_ptr changed_file_body) {
     enqueue_to_dispatcher([this, file_path, changed_file_body] {
-      file_changed(file_path,
-                   changed_file_body);
+      notifications_(file_change_notification{file_path, changed_file_body});
     });
   }
 
   void emit_watched_file_availability_changed(const std::string& file_path,
                                               availability availability) {
     enqueue_to_dispatcher([this, file_path, availability] {
-      watched_file_availability_changed(file_path,
-                                        availability);
+      notifications_(file_availability_notification{file_path, availability});
+    });
+  }
+
+  void emit_error(std::string message) {
+    enqueue_to_dispatcher([this, message = std::move(message)] {
+      notifications_(error_notification{message});
     });
   }
 
@@ -599,9 +657,7 @@ private:
             update_stream();
           });
         } else {
-          enqueue_to_dispatcher([this, watched_root] {
-            error_occurred("Failed to open directory for vnode monitoring: " + watched_root);
-          });
+          emit_error("Failed to open directory for vnode monitoring: " + watched_root);
         }
         continue;
       }
@@ -611,9 +667,7 @@ private:
                                            queue_);
       if (!source) {
         ::close(fd);
-        enqueue_to_dispatcher([this, watched_root] {
-          error_occurred("Failed to create vnode monitor for directory: " + watched_root);
-        });
+        emit_error("Failed to create vnode monitor for directory: " + watched_root);
         continue;
       }
       watch->source = source;

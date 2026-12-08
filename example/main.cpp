@@ -4,7 +4,6 @@
 #include <pqrs/environment_variable.hpp>
 #include <pqrs/osx/autorelease_pool.hpp>
 #include <pqrs/osx/file_monitor.hpp>
-#include <pqrs/signal_slot/scoped_connections.hpp>
 #include <pthread.h>
 #include <signal.h>
 
@@ -59,14 +58,11 @@ int main() {
       std::cout << std::endl;
     };
 
-    pqrs::signal_slot::scoped_connections connections;
-    connections.add(file_monitor->watched_file_availability_changed.connect(on_availability_changed));
-    connections.add(file_monitor->file_changed.connect([](const auto& changed_file_path, const auto&) {
-      std::cout << "file_changed: " << changed_file_path << std::endl;
-    }));
-    connections.add(file_monitor->error_occurred.connect([](const auto& message) {
-      std::cerr << "error_occurred: " << message << std::endl;
-    }));
+    auto connection = file_monitor->connect({
+        .watched_file_availability_changed = on_availability_changed,
+        .file_changed = [](const auto& changed_file_path, const auto&) { std::cout << "file_changed: " << changed_file_path << std::endl; },
+        .error_occurred = [](const auto& message) { std::cerr << "error_occurred: " << message << std::endl; },
+    });
 
     file_monitor->async_start();
 

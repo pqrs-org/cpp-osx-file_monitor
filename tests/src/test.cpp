@@ -9,7 +9,6 @@
 #include <mutex>
 #include <optional>
 #include <pqrs/osx/file_monitor.hpp>
-#include <pqrs/signal_slot/scoped_connections.hpp>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -72,8 +71,7 @@ public:
     file_monitor_ = std::make_unique<pqrs::osx::file_monitor>(dispatcher_,
                                                               parameters);
 
-    connections_.add(file_monitor_->file_changed.connect([&](auto&& changed_file_path,
-                                                             auto&& changed_file_body) {
+    const auto on_file_changed = [&](auto&& changed_file_path, auto&& changed_file_body) {
       static_assert(std::same_as<decltype(*changed_file_body), const std::vector<uint8_t>&>);
 
       const auto to_optional_string = [](const auto& body) -> std::optional<std::string> {
@@ -95,10 +93,9 @@ public:
       }
 
       condition_variable_.notify_all();
-    }));
+    };
 
-    connections_.add(file_monitor_->watched_file_availability_changed.connect([&](const auto& watched_file,
-                                                                                  auto availability) {
+    const auto on_availability_changed = [&](const auto& watched_file, auto availability) {
       // std::cout << "watched_file_availability_changed: " << watched_file << " " << availability << std::endl;
 
       {
@@ -111,7 +108,12 @@ public:
       }
 
       condition_variable_.notify_all();
-    }));
+    };
+
+    connection_ = file_monitor_->connect({
+        .watched_file_availability_changed = on_availability_changed,
+        .file_changed = on_file_changed,
+    });
 
     file_monitor_->async_start();
 
@@ -122,7 +124,7 @@ public:
   }
 
   ~test_file_monitor() {
-    connections_.reset();
+    connection_.reset();
     dispatcher_->terminate();
     dispatcher_ = nullptr;
   }
@@ -304,7 +306,7 @@ private:
   std::optional<std::string> last_file_path_;
   std::unordered_map<std::string, std::optional<std::string>> last_file_bodies_;
   std::unordered_map<std::string, std::optional<pqrs::osx::file_monitor::availability>> last_availabilities_;
-  pqrs::signal_slot::scoped_connections connections_;
+  pqrs::signal_slot::scoped_connection connection_;
 };
 } // namespace
 
@@ -1100,8 +1102,9 @@ int main() {
     }));
   };
 
-  "file_changed subscriptions disconnect independently"_test = [] {
+  "handler groups disconnect independently"_test = [] {
     using namespace std::chrono_literals;
+    using monitor_type = pqrs::osx::file_monitor;
 
     const std::string file_path = "target/connection_test";
     std::filesystem::create_directories("target");
@@ -1109,33 +1112,48 @@ int main() {
 
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
-    auto monitor = std::make_unique<pqrs::osx::file_monitor>(
-        dispatcher, pqrs::osx::file_monitor::parameters{.files = {file_path}});
+    auto monitor = std::make_unique<monitor_type>(
+        dispatcher, monitor_type::parameters{.files = {file_path}});
 
     std::promise<void> initial_delivery;
     std::promise<void> replay_delivery;
+    std::promise<void> removal_delivery;
     std::atomic_size_t removed_handler_calls{0};
     size_t deliveries = 0;
 
-    auto removed = monitor->file_changed.connect([&](const auto&, const auto&) {
-      ++removed_handler_calls;
-    });
-    auto remaining = monitor->file_changed.connect([&](const auto&, const auto&) {
-      if (++deliveries == 1) {
-        initial_delivery.set_value();
-      } else if (deliveries == 2) {
-        replay_delivery.set_value();
-      }
-    });
+    monitor_type::handlers removed_handlers{
+        .watched_file_availability_changed = [&](const auto&, auto) { ++removed_handler_calls; },
+        .file_changed = [&](const auto&, const auto&) { ++removed_handler_calls; },
+    };
+    auto removed = monitor->connect(std::move(removed_handlers));
+    expect(!removed_handlers.watched_file_availability_changed);
+    expect(!removed_handlers.file_changed);
+    expect(!monitor->connect({}).connected());
+
+    const monitor_type::handlers remaining_handlers{
+        .file_changed = [&](const auto&, const auto& body) {
+          if (!body) {
+            removal_delivery.set_value();
+          } else if (++deliveries == 1) {
+            initial_delivery.set_value();
+          } else if (deliveries == 2) {
+            replay_delivery.set_value();
+          }
+        },
+    };
+    auto remaining = monitor->connect(remaining_handlers);
+    expect(static_cast<bool>(remaining_handlers.file_changed));
 
     monitor->async_start();
     expect(initial_delivery.get_future().wait_for(5s) == std::future_status::ready);
-    expect(removed_handler_calls.load() == 1_u);
+    expect(removed_handler_calls.load() == 2_u);
 
     removed.reset();
     monitor->enqueue_file_changed(file_path);
     expect(replay_delivery.get_future().wait_for(5s) == std::future_status::ready);
-    expect(removed_handler_calls.load() == 1_u);
+    system("/bin/rm target/connection_test");
+    expect(removal_delivery.get_future().wait_for(5s) == std::future_status::ready);
+    expect(removed_handler_calls.load() == 2_u);
     expect(remaining.connected());
 
     monitor.reset();
