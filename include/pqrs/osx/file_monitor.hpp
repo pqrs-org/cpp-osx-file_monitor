@@ -355,6 +355,9 @@ private:
   void update_stream(const std::vector<fs_event>& events = {},
                      const std::optional<vnode_event>& directory_event = std::nullopt,
                      std::string event_root = {}) {
+    // A changed root can leave the stream attached to the old directory, and
+    // dropped events leave gaps in the file history. Restart the source stream
+    // and reread its files in either case.
     const bool force_restart = std::ranges::any_of(events, [](const auto& event) {
       return event.flags & (kFSEventStreamEventFlagRootChanged |
                             kFSEventStreamEventFlagKernelDropped |
@@ -404,11 +407,18 @@ private:
     // A file can be readable by name even if opening its parent returns EACCES.
     // Report that failure through error_occurred and keep any other watches
     // active. FSEvents stays scoped to resolved target parents.
+    // Vnode and FSEvents can report changes to the same path in either order.
+    // Resolve the current targets on each update and retain the previous
+    // resolution for comparison until this update finishes.
     auto paths = resolve_watched_paths(watched_paths_);
     const auto roots = make_stream_roots(paths);
+    // Keep track of streams added, replaced, or removed so their files can
+    // be reread even when their resolved paths are unchanged.
     const auto changed_roots = update_fsevent_streams(roots, force_restart ? event_root : std::string{}, directory_event);
     if (!changed_roots.empty()) {
-      // Read after the new streams start and recheck the native watch sets.
+      // Resolve again after starting the streams. A link or directory may
+      // have changed while the streams were being updated. Reconcile the
+      // streams again if their roots no longer match the current resolution.
       paths = resolve_watched_paths(paths);
       if (make_stream_roots(paths) != roots) {
         enqueue_to_dispatcher([this] {
@@ -424,20 +434,44 @@ private:
 
     for (size_t i = 0; i < paths.size(); ++i) {
       const auto& path = paths[i];
+      // Keep the last resolution to detect path changes and match events
+      // that were queued before the current resolution took effect.
+      // For example, this process writes to "a/config" while "link" points
+      // there, then "link" is retargeted to "b/config" before the OwnEvent
+      // is handled. The previous resolution matches the write to "a/config".
+      // Comparing the targets detects the retarget, so file_changed can still
+      // report the contents of "b/config" despite the queued OwnEvent.
       const auto* previous = i < watched_paths_.size() ? &watched_paths_[i] : nullptr;
+      // An initial read or a change in path resolution requires a fresh
+      // snapshot. A symlink or a directory needed for ".." can change even
+      // when the resolved target string stays the same.
       const bool path_changed = !previous || !path.same_resolution(*previous);
+      // A file can move between streams when a link is retargeted. Use both
+      // parents to catch retirement of the old stream and events queued on it.
       const auto root = path.target.parent_path().string();
       const auto previous_root = previous ? previous->target.parent_path().string() : std::string{};
       const bool root_changed = changed_roots.contains(root) || changed_roots.contains(previous_root);
+      // Streams are recursive and their roots can overlap. Only use a batch
+      // to classify changes for files assigned to its source stream before
+      // or after this update.
       const bool from_file_stream = !event_root.empty() && (event_root == root || event_root == previous_root);
+      // A dropped-event or root-change batch can omit the file's path.
+      // Reread every affected file even if no event matches it.
       const bool rescan_file = force_restart && from_file_stream;
       const auto event_kind = from_file_stream ? classify_file_events(events, path, previous) : file_event_kind::none;
+      // Own file writes still refresh the cache. An own directory event
+      // alone can trigger an availability check while leaving any content
+      // change for its file event.
       const bool has_content_event = event_kind == file_event_kind::own_file ||
                                      event_kind == file_event_kind::external_or_coalesced;
+      // Suppress file_changed for a matching OwnEvent by default. If
+      // another condition requires a read and there is no matching event,
+      // allow notification because there is no writer attribution.
       const bool emit_body_signal = event_kind == file_event_kind::none ||
                                     event_kind == file_event_kind::external_or_coalesced;
 
-      // Permission changes can affect readability without changing path resolution.
+      // A permission change along either resolution can affect readability
+      // without changing the target, so check availability separately.
       const bool directory_attributes_changed = directory_event && directory_event->attributes_changed &&
                                                 (path.passes_through(directory_event->directory) ||
                                                  (previous && previous->passes_through(directory_event->directory)));
