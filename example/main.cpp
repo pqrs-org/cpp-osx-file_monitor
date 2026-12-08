@@ -60,8 +60,12 @@ int main() {
 
     auto connection = file_monitor->connect({
         .watched_file_availability_changed = on_availability_changed,
-        .file_changed = [](const auto& changed_file_path, const auto&) { std::cout << "file_changed: " << changed_file_path << std::endl; },
-        .error_occurred = [](const auto& message) { std::cerr << "error_occurred: " << message << std::endl; },
+        .file_changed = [](const auto& changed_file_path, const auto&) {
+          std::cout << "file_changed: " << changed_file_path << std::endl;
+        },
+        .error_occurred = [](const auto& message) {
+          std::cerr << "error_occurred: " << message << std::endl;
+        },
     });
 
     file_monitor->async_start();

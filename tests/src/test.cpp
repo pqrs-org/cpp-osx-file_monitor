@@ -4,6 +4,7 @@
 #include <concepts>
 #include <condition_variable>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <mutex>
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -217,6 +219,22 @@ public:
 
   void enqueue_file_changed(const std::string& file_path) {
     file_monitor_->enqueue_file_changed(file_path);
+  }
+
+  bool with_paused_dispatcher(const std::function<void()>& function) {
+    auto entered = std::make_shared<std::promise<void>>();
+    auto dispatcher_entered = entered->get_future();
+    std::promise<void> resume;
+    if (!file_monitor_->enqueue_to_dispatcher([entered, resumed = resume.get_future().share()] {
+          entered->set_value();
+          resumed.wait();
+        }) ||
+        dispatcher_entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+      return false;
+    }
+    function();
+    resume.set_value();
+    return true;
   }
 
   [[nodiscard]] size_t get_signal_count() const {
@@ -896,6 +914,81 @@ int main() {
     }));
   };
 
+  "parent directory permissions affect watched file availability"_test = [] {
+    using namespace std::string_literals;
+    using availability = pqrs::osx::file_monitor::availability;
+    using perms = std::filesystem::perms;
+
+    // Root can read the file even when the directory lacks search permission.
+    if (::geteuid() == 0) {
+      return;
+    }
+
+    const auto directory = "target/parent-permissions"s;
+    const auto path = directory + "/config";
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    std::ofstream(path) << "contents";
+
+    test_file_monitor monitor({.files = {path}});
+    expect(monitor.get_last_file_body(path) == "contents"s);
+    expect(monitor.get_last_availability(path) == availability::available);
+    monitor.clear_results();
+
+    std::filesystem::permissions(directory, perms::owner_read | perms::owner_write);
+    expect(!std::ifstream(path).is_open());
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(path) == availability::unavailable &&
+             state.last_file_bodies.contains(path) &&
+             !state.get_last_file_body(path);
+    }));
+    expect(monitor.wait_until_enqueued_file_body(path, std::nullopt));
+    monitor.clear_results();
+
+    std::filesystem::permissions(directory, perms::owner_all);
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(path) == availability::available &&
+             state.get_last_file_body(path) == "contents"s;
+    }));
+    expect(monitor.wait_until_enqueued_file_body(path, "contents"s));
+  };
+
+  "parent attribute changes preserve FSEvents content notifications"_test = [] {
+    using namespace std::chrono_literals;
+    using namespace std::string_literals;
+    using perms = std::filesystem::perms;
+
+    const auto directory = "target/parent-attributes"s;
+    const auto path = directory + "/config";
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    std::filesystem::permissions(directory, perms::owner_all);
+    std::ofstream(path) << "initial";
+
+    test_file_monitor monitor({.files = {path}});
+    expect(monitor.get_last_file_body(path) == "initial"s);
+
+    const auto signal_count = monitor.get_signal_count();
+    expect(monitor.with_paused_dispatcher([&] {
+      std::filesystem::permissions(directory, perms::owner_all | perms::group_exec);
+      // Let the vnode event queue up while the dispatcher is paused.
+      std::this_thread::sleep_for(200ms);
+      std::ofstream(path) << "own";
+    }));
+    expect(monitor.wait_for_no_signal(signal_count));
+    expect(monitor.wait_until_enqueued_file_body(path, "own"s));
+
+    monitor.clear_results();
+    expect(monitor.with_paused_dispatcher([&] {
+      std::filesystem::permissions(directory, perms::owner_all);
+      std::this_thread::sleep_for(200ms);
+      system("/bin/echo -n external > target/parent-attributes/config");
+    }));
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(path) == "external"s;
+    }));
+  };
+
   "file monitoring follows a previously missing parent directory"_test = [] {
     using namespace std::string_literals;
     using availability = pqrs::osx::file_monitor::availability;
@@ -1048,7 +1141,8 @@ int main() {
     }));
   };
 
-  "stream restart preserves unaffected files"_test = [] {
+  "moving a stream root preserves notifications for other roots"_test = [] {
+    using namespace std::chrono_literals;
     using namespace std::string_literals;
     using availability = pqrs::osx::file_monitor::availability;
 
@@ -1066,14 +1160,31 @@ int main() {
     monitor.clear_results();
 
     const auto signal_count = monitor.get_signal_count();
-    system("/bin/mv target/restart/moving target/restart/moved");
+    expect(monitor.with_paused_dispatcher([&] {
+      std::filesystem::rename("target/restart/moving", "target/restart/moved");
+      // Wait for the root change to be queued before writing from this process.
+      std::this_thread::sleep_for(200ms);
+      std::ofstream(stable) << "own";
+    }));
     expect(monitor.wait_until([&](const auto& state) {
       return state.get_last_availability(moving) == availability::unavailable &&
              state.last_file_bodies.contains(moving) &&
              !state.get_last_file_body(moving);
     }));
     expect(monitor.wait_for_no_signal(signal_count + 2));
-    expect(monitor.wait_until_enqueued_file_body(stable, "stable"s));
+    expect(monitor.wait_until_enqueued_file_body(stable, "own"s));
+
+    monitor.clear_results();
+    expect(monitor.with_paused_dispatcher([] {
+      std::filesystem::rename("target/restart/moved", "target/restart/moving");
+      std::this_thread::sleep_for(200ms);
+      system("/bin/echo -n external > target/restart/stable/file");
+    }));
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_availability(moving) == availability::available &&
+             state.get_last_file_body(moving) == "moving"s &&
+             state.get_last_file_body(stable) == "external"s;
+    }));
   };
 
   "file_size_limit"_test = [] {
@@ -1122,8 +1233,12 @@ int main() {
     size_t deliveries = 0;
 
     monitor_type::handlers removed_handlers{
-        .watched_file_availability_changed = [&](const auto&, auto) { ++removed_handler_calls; },
-        .file_changed = [&](const auto&, const auto&) { ++removed_handler_calls; },
+        .watched_file_availability_changed = [&](const auto&, auto) {
+          ++removed_handler_calls;
+        },
+        .file_changed = [&](const auto&, const auto&) {
+          ++removed_handler_calls;
+        },
     };
     auto removed = monitor->connect(std::move(removed_handlers));
     expect(!removed_handlers.watched_file_availability_changed);

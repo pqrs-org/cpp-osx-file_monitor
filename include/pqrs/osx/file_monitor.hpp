@@ -106,7 +106,11 @@ public:
     stored.file_changed.swap(callbacks.file_changed);
     stored.error_occurred.swap(callbacks.error_occurred);
     return notifications_.connect([callbacks = std::move(stored)](const notification& event) {
-      std::visit([&](const auto& payload) { payload.deliver(callbacks); }, event);
+      std::visit(
+          [&](const auto& payload) {
+            payload.deliver(callbacks);
+          },
+          event);
     });
   }
 
@@ -137,7 +141,9 @@ public:
     // Retire the native watchers on their queue after detaching from the dispatcher.
     dispatch_sync(queue_, ^{
       vnode_watches_.clear();
-      release_stream(stream_, true);
+      for (const auto& [root, stream] : streams_) {
+        release_stream(stream, true);
+      }
       impl::file_monitors_manager::erase(this);
     });
 
@@ -208,24 +214,14 @@ private:
   using vnode_directories = std::unordered_map<std::string, unsigned long>;
   static constexpr unsigned long vnode_invalidation_flags = DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_REVOKE;
 
-  // Start the new stream before retiring the old one. If registration fails,
-  // keep receiving events for the previous roots so a later event can retry.
-  bool replace_stream(stream_directories roots) {
-    if (roots.empty()) {
-      release_stream(std::exchange(stream_, nullptr), true);
-      stream_roots_.clear();
-      return true;
-    }
-
+  // Start a replacement before retiring the previous stream for this root.
+  bool replace_stream(const std::string& root, FSEventStreamRef& current_stream) {
     auto directories = cf::make_cf_mutable_array();
-    if (!directories) {
+    auto directory = cf::make_cf_string(root);
+    if (!directories || !directory) {
       return false;
     }
-    for (const auto& root : roots) {
-      if (auto directory = cf::make_cf_string(root)) {
-        CFArrayAppendValue(*directories, *directory);
-      }
-    }
+    CFArrayAppendValue(*directories, *directory);
 
     FSEventStreamContext context{0};
     context.info = this;
@@ -249,9 +245,7 @@ private:
       return false;
     }
 
-    auto previous = std::exchange(stream_, stream);
-    stream_roots_ = std::move(roots);
-    release_stream(previous, true);
+    release_stream(std::exchange(current_stream, stream), true);
     return true;
   }
 
@@ -269,6 +263,47 @@ private:
     std::filesystem::path path;
     FSEventStreamEventFlags flags;
   };
+
+  enum class file_refresh {
+    contents_and_availability,
+    availability_only,
+  };
+
+  struct vnode_event {
+    std::filesystem::path directory;
+    bool invalidated;
+    bool attributes_changed;
+  };
+
+  stream_directories update_fsevent_streams(const stream_directories& roots,
+                                            const std::string& root_to_restart,
+                                            const std::optional<vnode_event>& directory_event) {
+    stream_directories changed_roots;
+    std::erase_if(streams_, [&](const auto& entry) {
+      if (roots.contains(entry.first)) {
+        return false;
+      }
+      changed_roots.insert(entry.first);
+      release_stream(entry.second, true);
+      return true;
+    });
+
+    for (const auto& root : roots) {
+      const bool invalidated = directory_event && directory_event->invalidated &&
+                               contains_path(directory_event->directory, std::filesystem::path(root));
+      const auto [entry, inserted] = streams_.try_emplace(root, nullptr);
+      if (!inserted && root != root_to_restart && !invalidated) {
+        continue;
+      }
+
+      if (replace_stream(root, entry->second)) {
+        changed_roots.insert(root);
+      } else if (inserted) {
+        streams_.erase(entry);
+      }
+    }
+    return changed_roots;
+  }
 
   static void static_stream_callback(ConstFSEventStreamRef stream,
                                      void* client_callback_info,
@@ -301,15 +336,19 @@ private:
     FSEventStreamRetain(source);
     std::shared_ptr<std::remove_pointer_t<FSEventStreamRef>> retained_stream(source, FSEventStreamRelease);
     self->enqueue_to_dispatcher([self, fs_events, retained_stream] {
-      if (self->stream_ == retained_stream.get()) {
-        self->update_stream(*fs_events);
+      const auto stream = std::ranges::find_if(self->streams_, [&](const auto& entry) {
+        return entry.second == retained_stream.get();
+      });
+      if (stream != self->streams_.end()) {
+        self->update_stream(*fs_events, std::nullopt, stream->first);
       }
     });
   }
 
   // This method is executed in the dispatcher thread.
   void update_stream(const std::vector<fs_event>& events = {},
-                     const std::filesystem::path& invalidated_directory = {}) {
+                     const std::optional<vnode_event>& directory_event = std::nullopt,
+                     std::string event_root = {}) {
     const bool force_restart = std::ranges::any_of(events, [](const auto& event) {
       return event.flags & (kFSEventStreamEventFlagRootChanged |
                             kFSEventStreamEventFlagKernelDropped |
@@ -331,8 +370,11 @@ private:
     //
     // A vnode watch follows the open filesystem object. Watching each file this
     // way would require a descriptor per file and reopening it after an atomic
-    // replacement. A single FSEvents stream can serve multiple files and report
-    // updates at their paths even when the underlying file objects change.
+    // replacement. An FSEvents stream can serve multiple files in a directory
+    // and report updates even when the underlying file objects change.
+    //
+    // Keep one stream per target parent. If one root moves, the other streams
+    // retain their queued file events and can still classify writes with OwnEvent.
     //
     // FSEvents with kFSEventStreamCreateFlagMarkSelf also provides
     // kFSEventStreamEventFlagOwnEvent. This lets us refresh the cached contents
@@ -357,47 +399,67 @@ private:
     // Report that failure through error_occurred and keep any other watches
     // active. FSEvents stays scoped to resolved target parents.
     auto paths = resolve_watched_paths(watched_paths_);
-    auto roots = make_stream_roots(paths);
-    const bool stream_root_invalidated = !invalidated_directory.empty() &&
-                                         std::ranges::any_of(stream_roots_, [&](const auto& root) {
-                                           return contains_path(invalidated_directory, std::filesystem::path(root));
-                                         });
-    const bool restarted = (force_restart || stream_root_invalidated || roots != stream_roots_) &&
-                           replace_stream(std::move(roots));
-    if (restarted) {
-      // Read after the new stream starts and recheck the native watch sets.
+    const auto roots = make_stream_roots(paths);
+    const auto changed_roots = update_fsevent_streams(roots, force_restart ? event_root : std::string{}, directory_event);
+    if (!changed_roots.empty()) {
+      // Read after the new streams start and recheck the native watch sets.
       paths = resolve_watched_paths(paths);
-      if (make_stream_roots(paths) != stream_roots_) {
+      if (make_stream_roots(paths) != roots) {
         enqueue_to_dispatcher([this] {
           update_stream();
         });
       }
     }
     update_vnode_watches(make_vnode_roots(paths));
-    ready_ = stream_ || !vnode_watches_.empty();
+    ready_ = !streams_.empty() || !vnode_watches_.empty();
     if (!ready()) {
       return;
     }
 
     for (size_t i = 0; i < paths.size(); ++i) {
-      const bool path_changed = i >= watched_paths_.size() || !paths[i].same_resolution(watched_paths_[i]);
+      const bool has_previous_path = i < watched_paths_.size();
+      const bool path_changed = !has_previous_path || !paths[i].same_resolution(watched_paths_[i]);
+      const auto root = paths[i].target.parent_path().string();
+      const auto previous_root = has_previous_path ? watched_paths_[i].target.parent_path().string() : std::string{};
+      const bool root_changed = changed_roots.contains(root) || changed_roots.contains(previous_root);
+      const bool from_file_stream = !event_root.empty() && (event_root == root || event_root == previous_root);
+      const bool rescan_file = force_restart && from_file_stream;
+      // Permission changes can affect readability without changing path resolution.
+      const bool directory_attributes_changed = directory_event && directory_event->attributes_changed &&
+                                                (paths[i].passes_through(directory_event->directory) ||
+                                                 (has_previous_path && watched_paths_[i].passes_through(directory_event->directory)));
       bool matched = false;
+      bool matched_content_event = false;
       bool external_change = false;
       for (const auto& event : events) {
-        if (paths[i].matches(event) ||
-            (i < watched_paths_.size() && watched_paths_[i].matches(event))) {
+        if (from_file_stream &&
+            (paths[i].matches(event) ||
+             (has_previous_path && watched_paths_[i].matches(event)))) {
           matched = true;
+          const bool rescan = event.flags & kFSEventStreamEventFlagMustScanSubDirs;
+          const bool own_event = event.flags & kFSEventStreamEventFlagOwnEvent;
+          const bool directory_only = (event.flags & kFSEventStreamEventFlagItemIsDir) &&
+                                      !(event.flags & (kFSEventStreamEventFlagItemIsFile |
+                                                       kFSEventStreamEventFlagItemIsSymlink));
+          // An own directory event attributes the directory change to this process.
+          if (own_event && directory_only && !rescan) {
+            continue;
+          }
+          matched_content_event = true;
           // A coalesced directory event may include changes from other processes.
-          if ((event.flags & kFSEventStreamEventFlagMustScanSubDirs) ||
-              !(event.flags & kFSEventStreamEventFlagOwnEvent)) {
+          if (rescan || !own_event) {
             external_change = true;
             break;
           }
         }
       }
 
-      if (restarted || path_changed || matched || force_restart) {
-        refresh_watched_file(parameters_.files[i], force_restart || !matched || external_change);
+      if (root_changed || path_changed || matched_content_event || rescan_file) {
+        refresh_watched_file(parameters_.files[i], file_refresh::contents_and_availability,
+                             rescan_file || !matched || external_change);
+      } else if (directory_attributes_changed || matched) {
+        // Leave content-only changes for a file event or a full rescan.
+        refresh_watched_file(parameters_.files[i], file_refresh::availability_only, !matched);
       }
     }
     watched_paths_ = std::move(paths);
@@ -442,6 +504,17 @@ private:
              links == other.links &&
              parent_steps == other.parent_steps &&
              waiting_for_link == other.waiting_for_link;
+    }
+
+    [[nodiscard]] bool passes_through(const std::filesystem::path& directory) const {
+      const auto under_directory = [&](const auto& path) {
+        return contains_path(directory, path);
+      };
+      return under_directory(target) ||
+             std::ranges::any_of(links, under_directory) ||
+             std::ranges::any_of(parent_steps, [&](const auto& step) {
+               return under_directory(step.path);
+             });
     }
 
     [[nodiscard]] bool matches(const fs_event& event) const {
@@ -679,34 +752,41 @@ private:
       // A cancelled watcher may still have work queued on either dispatcher.
       // Check its lifetime again before using the monitor on either queue.
       std::weak_ptr<vnode_watch> weak_watch = watch;
-      const auto update = [this, weak_watch, watched_root](bool invalidated) {
+      const auto update = [this, weak_watch, watched_root](bool invalidated, bool attributes_changed) {
         if (weak_watch.expired()) {
           return;
         }
-        enqueue_to_dispatcher([this, weak_watch, watched_root, invalidated] {
+        enqueue_to_dispatcher([this, weak_watch, watched_root, invalidated, attributes_changed] {
           if (!weak_watch.expired()) {
+            const std::filesystem::path directory(watched_root);
             if (invalidated) {
-              const std::filesystem::path invalidated_root(watched_root);
               std::erase_if(vnode_watches_, [&](const auto& watch) {
-                return contains_path(invalidated_root, std::filesystem::path(watch.first));
+                return contains_path(directory, std::filesystem::path(watch.first));
               });
-              update_stream({}, invalidated_root);
-            } else {
-              update_stream();
             }
+            update_stream({}, vnode_event{directory, invalidated, attributes_changed});
           }
         });
       };
       dispatch_source_set_event_handler(source, ^{
-        update(dispatch_source_get_data(source) & vnode_invalidation_flags);
+        const auto changes = dispatch_source_get_data(source);
+        update(changes & vnode_invalidation_flags, changes & DISPATCH_VNODE_ATTRIB);
       });
+      struct stat opened{};
+      const bool opened_attributes_known = ::fstat(fd, &opened) == 0;
+      const bool watch_attributes = flags & DISPATCH_VNODE_ATTRIB;
       dispatch_source_set_registration_handler(source, ^{
-        // The directory may have been replaced between open and registration.
-        struct stat opened{}, current{};
-        update(::fstat(fd, &opened) != 0 ||
-               ::stat(watched_root.c_str(), &current) != 0 ||
-               opened.st_dev != current.st_dev ||
-               opened.st_ino != current.st_ino);
+        // Check for replacement or a permission change before the watch was armed.
+        struct stat current{};
+        const bool invalidated = !opened_attributes_known ||
+                                 ::stat(watched_root.c_str(), &current) != 0 ||
+                                 opened.st_dev != current.st_dev ||
+                                 opened.st_ino != current.st_ino;
+        update(invalidated,
+               watch_attributes && !invalidated &&
+                   (opened.st_mode != current.st_mode ||
+                    opened.st_uid != current.st_uid ||
+                    opened.st_gid != current.st_gid));
       });
       dispatch_activate(source);
       vnode_watches_.emplace(root, std::move(watch));
@@ -714,8 +794,9 @@ private:
   }
 
   void refresh_watched_file(const std::string& file_path,
+                            file_refresh refresh,
                             bool emit_body_signal) {
-    auto [updated, file_body, availability] = update_file_bodies(file_path);
+    auto [updated, file_body, availability] = update_file_bodies(file_path, refresh);
     if (availability) {
       emit_watched_file_availability_changed(file_path,
                                              *availability);
@@ -727,7 +808,8 @@ private:
   }
 
   // This method is executed in the dispatcher thread.
-  [[nodiscard]] std::tuple<bool, file_body_ptr, std::optional<availability>> update_file_bodies(const std::string& file_path) {
+  [[nodiscard]] std::tuple<bool, file_body_ptr, std::optional<availability>> update_file_bodies(const std::string& file_path,
+                                                                                                file_refresh refresh) {
     file_body_ptr file_body;
     if (auto result = pqrs::filesystem::read_file(file_path, {.max_size = parameters_.max_file_size})) {
       file_body = result->get();
@@ -736,15 +818,12 @@ private:
     auto it = file_bodies_.find(file_path);
     auto previous_available = it != std::end(file_bodies_) && static_cast<bool>(it->second);
     auto current_available = static_cast<bool>(file_body);
-    if (it != std::end(file_bodies_)) {
-      const auto& previous_body = it->second;
-      const bool both_unavailable = !previous_body && !file_body;
-      const bool same_contents = previous_body && file_body && *previous_body == *file_body;
-
-      if (both_unavailable || same_contents) {
-        // Neither availability nor contents have changed.
-        return {false, nullptr, std::nullopt};
-      }
+    if (it != std::end(file_bodies_) &&
+        current_available == previous_available &&
+        (refresh == file_refresh::availability_only ||
+         !current_available ||
+         *it->second == *file_body)) {
+      return {false, nullptr, std::nullopt};
     }
 
     auto availability = current_available != previous_available
@@ -758,9 +837,8 @@ private:
 
   const parameters parameters_;
   dispatch_queue_t queue_{};
-  FSEventStreamRef stream_{};
   std::atomic<bool> ready_{false};
-  stream_directories stream_roots_;
+  std::unordered_map<std::string, FSEventStreamRef> streams_;
   std::vector<watched_path> watched_paths_;
   std::unordered_map<std::string, std::shared_ptr<vnode_watch>> vnode_watches_;
   std::unordered_map<std::string, file_body_ptr> file_bodies_;
