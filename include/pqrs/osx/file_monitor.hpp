@@ -648,15 +648,18 @@ private:
 
   void update_vnode_watches(const vnode_directories& roots) {
     std::erase_if(vnode_watches_, [&](const auto& entry) {
-      const auto root = roots.find(entry.first);
-      return root == roots.end() || entry.second->flags != root->second;
+      return !roots.contains(entry.first);
     });
 
     for (const auto& [root, flags] : roots) {
-      if (vnode_watches_.contains(root)) {
+      if (auto existing = vnode_watches_.find(root);
+          existing != vnode_watches_.end() && existing->second->flags == flags) {
         continue;
       }
 
+      // Keep the current watch until a replacement has been activated.
+      // If permissions prevent reopening the directory, the existing
+      // descriptor can still report when its permissions are restored.
       const auto watched_root = root;
       auto watch = std::make_shared<vnode_watch>();
       // Vnode monitoring requires permission to open the directory itself.
@@ -729,7 +732,7 @@ private:
                     opened.st_gid != current.st_gid));
       });
       dispatch_activate(source);
-      vnode_watches_.emplace(root, std::move(watch));
+      vnode_watches_.insert_or_assign(root, std::move(watch));
     }
   }
 

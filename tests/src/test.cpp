@@ -979,10 +979,10 @@ int main() {
     test_file_monitor monitor({.files = {path}});
     expect(monitor.get_last_file_body(path) == "contents"s);
     expect(monitor.get_last_availability(path) == availability::available);
-    for (const auto& directory : {parent, ancestor}) {
+    const auto check_availability = [&](const std::string& directory, perms restricted_permissions) {
       monitor.clear_results();
 
-      std::filesystem::permissions(directory, perms::owner_read | perms::owner_write);
+      std::filesystem::permissions(directory, restricted_permissions);
       expect(!std::ifstream(path).is_open());
       expect(monitor.wait_until([&](const auto& state) {
         return state.get_last_availability(path) == availability::unavailable &&
@@ -998,7 +998,13 @@ int main() {
                state.get_last_file_body(path) == "contents"s;
       }));
       expect(monitor.wait_until_enqueued_file_body(path, "contents"s));
-    }
+    };
+
+    check_availability(parent, perms::owner_read | perms::owner_write);
+    check_availability(ancestor, perms::owner_read | perms::owner_write);
+
+    // The ancestor cannot be reopened while it has no permissions.
+    check_availability(ancestor, perms::none);
   };
 
   "parent attribute changes preserve FSEvents content notifications"_test = [] {
