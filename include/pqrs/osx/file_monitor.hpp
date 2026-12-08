@@ -280,6 +280,12 @@ private:
     // replacement. A single FSEvents stream can serve multiple files and report
     // updates at their paths even when the underlying file objects change.
     //
+    // FSEvents with kFSEventStreamCreateFlagMarkSelf also provides
+    // kFSEventStreamEventFlagOwnEvent. This lets us refresh the cached contents
+    // while suppressing file_changed for changes attributed to this process.
+    // Vnode notifications identify the kind of change and carry no writer
+    // identity, so they cannot provide that distinction.
+    //
     // While the target parent is missing, watch direct entry changes in the
     // nearest existing ancestor. Move that watch closer as directories appear
     // and start FSEvents once the target parent exists. When an ancestor moves,
