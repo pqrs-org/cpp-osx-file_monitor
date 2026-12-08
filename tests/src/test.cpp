@@ -914,6 +914,51 @@ int main() {
     }));
   };
 
+  "symlink retargeting reports changes despite queued writes to the old target"_test = [] {
+    using namespace std::chrono_literals;
+    using namespace std::string_literals;
+
+    const auto link = "target/retarget-own/source/link"s;
+    const auto first = "target/retarget-own/first/config"s;
+    const auto second = "target/retarget-own/second/config"s;
+    const auto sentinel = "target/retarget-own/first/sentinel"s;
+    const auto replacement = "target/retarget-own/source/next"s;
+    std::filesystem::remove_all("target/retarget-own");
+    std::filesystem::create_directories("target/retarget-own/source");
+    std::filesystem::create_directories("target/retarget-own/first");
+    std::filesystem::create_directories("target/retarget-own/second");
+    std::ofstream(first) << "initial";
+    std::ofstream(second) << "redirected";
+    std::ofstream(sentinel) << "sentinel";
+    std::ofstream("target/retarget-own/second/other") << "same parent";
+    std::filesystem::create_symlink("../first/config", link);
+
+    // Keep the old target's stream active after the first retarget.
+    test_file_monitor monitor({.files = {link, sentinel}});
+    expect(monitor.get_last_file_body(link) == "initial"s);
+
+    const auto replace_link_while_write_is_pending = [&](const std::string& old_target,
+                                                         const std::string& new_target) {
+      std::filesystem::create_symlink(new_target, replacement);
+      expect(monitor.with_paused_dispatcher([&] {
+        std::ofstream(old_target) << "own";
+        // Queue the old target's FSEvents notification before changing the link.
+        std::this_thread::sleep_for(500ms);
+        std::filesystem::rename(replacement, link);
+      }));
+    };
+
+    replace_link_while_write_is_pending(first, "../second/config");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(link) == "redirected"s;
+    }));
+
+    replace_link_while_write_is_pending(second, "../second/other");
+    expect(monitor.wait_until([&](const auto& state) {
+      return state.get_last_file_body(link) == "same parent"s;
+    }));
+  };
+
   "parent directory permissions affect watched file availability"_test = [] {
     using namespace std::string_literals;
     using availability = pqrs::osx::file_monitor::availability;

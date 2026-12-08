@@ -38,7 +38,6 @@
 #include <string>
 #include <sys/stat.h>
 #include <system_error>
-#include <tuple>
 #include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
@@ -264,6 +263,13 @@ private:
     FSEventStreamEventFlags flags;
   };
 
+  enum class file_event_kind {
+    none,
+    own_directory,
+    own_file,
+    external_or_coalesced,
+  };
+
   enum class file_refresh {
     contents_and_availability,
     availability_only,
@@ -417,49 +423,34 @@ private:
     }
 
     for (size_t i = 0; i < paths.size(); ++i) {
-      const bool has_previous_path = i < watched_paths_.size();
-      const bool path_changed = !has_previous_path || !paths[i].same_resolution(watched_paths_[i]);
-      const auto root = paths[i].target.parent_path().string();
-      const auto previous_root = has_previous_path ? watched_paths_[i].target.parent_path().string() : std::string{};
+      const auto& path = paths[i];
+      const auto* previous = i < watched_paths_.size() ? &watched_paths_[i] : nullptr;
+      const bool path_changed = !previous || !path.same_resolution(*previous);
+      const auto root = path.target.parent_path().string();
+      const auto previous_root = previous ? previous->target.parent_path().string() : std::string{};
       const bool root_changed = changed_roots.contains(root) || changed_roots.contains(previous_root);
       const bool from_file_stream = !event_root.empty() && (event_root == root || event_root == previous_root);
       const bool rescan_file = force_restart && from_file_stream;
+      const auto event_kind = from_file_stream ? classify_file_events(events, path, previous) : file_event_kind::none;
+      const bool has_content_event = event_kind == file_event_kind::own_file ||
+                                     event_kind == file_event_kind::external_or_coalesced;
+      const bool emit_body_signal = event_kind == file_event_kind::none ||
+                                    event_kind == file_event_kind::external_or_coalesced;
+
       // Permission changes can affect readability without changing path resolution.
       const bool directory_attributes_changed = directory_event && directory_event->attributes_changed &&
-                                                (paths[i].passes_through(directory_event->directory) ||
-                                                 (has_previous_path && watched_paths_[i].passes_through(directory_event->directory)));
-      bool matched = false;
-      bool matched_content_event = false;
-      bool external_change = false;
-      for (const auto& event : events) {
-        if (from_file_stream &&
-            (paths[i].matches(event) ||
-             (has_previous_path && watched_paths_[i].matches(event)))) {
-          matched = true;
-          const bool rescan = event.flags & kFSEventStreamEventFlagMustScanSubDirs;
-          const bool own_event = event.flags & kFSEventStreamEventFlagOwnEvent;
-          const bool directory_only = (event.flags & kFSEventStreamEventFlagItemIsDir) &&
-                                      !(event.flags & (kFSEventStreamEventFlagItemIsFile |
-                                                       kFSEventStreamEventFlagItemIsSymlink));
-          // An own directory event attributes the directory change to this process.
-          if (own_event && directory_only && !rescan) {
-            continue;
-          }
-          matched_content_event = true;
-          // A coalesced directory event may include changes from other processes.
-          if (rescan || !own_event) {
-            external_change = true;
-            break;
-          }
-        }
-      }
-
-      if (root_changed || path_changed || matched_content_event || rescan_file) {
-        refresh_watched_file(parameters_.files[i], file_refresh::contents_and_availability,
-                             rescan_file || !matched || external_change);
-      } else if (directory_attributes_changed || matched) {
+                                                (path.passes_through(directory_event->directory) ||
+                                                 (previous && previous->passes_through(directory_event->directory)));
+      if (root_changed || path_changed || has_content_event || rescan_file) {
+        // A link retarget changes which file the caller is monitoring, even
+        // when a queued event marks a write to the old target as OwnEvent.
+        const bool link_target_changed = previous && path.target != previous->target &&
+                                         (!path.links.empty() || !previous->links.empty());
+        refresh_watched_file(parameters_.files[i], path.target, file_refresh::contents_and_availability,
+                             rescan_file || link_target_changed || emit_body_signal);
+      } else if (directory_attributes_changed || event_kind == file_event_kind::own_directory) {
         // Leave content-only changes for a file event or a full rescan.
-        refresh_watched_file(parameters_.files[i], file_refresh::availability_only, !matched);
+        refresh_watched_file(parameters_.files[i], path.target, file_refresh::availability_only, emit_body_signal);
       }
     }
     watched_paths_ = std::move(paths);
@@ -538,6 +529,34 @@ private:
       return matches_path(target) || std::ranges::any_of(links, matches_path);
     }
   };
+
+  [[nodiscard]] static file_event_kind classify_file_events(const std::vector<fs_event>& events,
+                                                            const watched_path& path,
+                                                            const watched_path* previous) {
+    auto kind = file_event_kind::none;
+    for (const auto& event : events) {
+      if (!path.matches(event) && !(previous && previous->matches(event))) {
+        continue;
+      }
+
+      // A coalesced directory event may include changes from other processes.
+      if ((event.flags & kFSEventStreamEventFlagMustScanSubDirs) ||
+          !(event.flags & kFSEventStreamEventFlagOwnEvent)) {
+        return file_event_kind::external_or_coalesced;
+      }
+
+      const bool directory_only = (event.flags & kFSEventStreamEventFlagItemIsDir) &&
+                                  !(event.flags & (kFSEventStreamEventFlagItemIsFile |
+                                                   kFSEventStreamEventFlagItemIsSymlink));
+      // An own directory event attributes the directory change to this process.
+      if (!directory_only) {
+        kind = file_event_kind::own_file;
+      } else if (kind == file_event_kind::none) {
+        kind = file_event_kind::own_directory;
+      }
+    }
+    return kind;
+  }
 
   [[nodiscard]] static bool contains_path(const std::filesystem::path& ancestor,
                                           const std::filesystem::path& path) {
@@ -794,45 +813,41 @@ private:
   }
 
   void refresh_watched_file(const std::string& file_path,
+                            const std::filesystem::path& expected_target,
                             file_refresh refresh,
                             bool emit_body_signal) {
-    auto [updated, file_body, availability] = update_file_bodies(file_path, refresh);
-    if (availability) {
-      emit_watched_file_availability_changed(file_path,
-                                             *availability);
-    }
-    if (updated && emit_body_signal) {
-      emit_file_changed(file_path,
-                        file_body);
-    }
-  }
-
-  // This method is executed in the dispatcher thread.
-  [[nodiscard]] std::tuple<bool, file_body_ptr, std::optional<availability>> update_file_bodies(const std::string& file_path,
-                                                                                                file_refresh refresh) {
     file_body_ptr file_body;
     if (auto result = pqrs::filesystem::read_file(file_path, {.max_size = parameters_.max_file_size})) {
       file_body = result->get();
     }
 
-    auto it = file_bodies_.find(file_path);
-    auto previous_available = it != std::end(file_bodies_) && static_cast<bool>(it->second);
-    auto current_available = static_cast<bool>(file_body);
-    if (it != std::end(file_bodies_) &&
-        current_available == previous_available &&
-        (refresh == file_refresh::availability_only ||
-         !current_available ||
-         *it->second == *file_body)) {
-      return {false, nullptr, std::nullopt};
+    if (!emit_body_signal && resolve_watched_path(file_path).target != expected_target) {
+      // The notification decision applies to the target resolved before this
+      // read. Reevaluate if the path now leads to a different file.
+      enqueue_to_dispatcher([this] {
+        update_stream();
+      });
+      return;
     }
 
-    auto availability = current_available != previous_available
-                            ? std::optional(current_available ? availability::available
-                                                              : availability::unavailable)
-                            : std::nullopt;
-    file_bodies_[file_path] = file_body;
+    const auto [cached, initial_read] = file_bodies_.try_emplace(file_path);
+    const bool was_available = static_cast<bool>(cached->second);
+    const bool is_available = static_cast<bool>(file_body);
+    if (!initial_read && is_available == was_available &&
+        (refresh == file_refresh::availability_only ||
+         !is_available ||
+         *cached->second == *file_body)) {
+      return;
+    }
 
-    return {true, file_body, availability};
+    cached->second = file_body;
+    if (is_available != was_available) {
+      emit_watched_file_availability_changed(file_path,
+                                             is_available ? availability::available : availability::unavailable);
+    }
+    if (emit_body_signal) {
+      emit_file_changed(file_path, std::move(file_body));
+    }
   }
 
   const parameters parameters_;
