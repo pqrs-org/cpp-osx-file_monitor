@@ -127,6 +127,7 @@ public:
 
   ~test_file_monitor() {
     connection_.reset();
+    file_monitor_.reset();
     dispatcher_->terminate();
     dispatcher_ = nullptr;
   }
@@ -1330,7 +1331,7 @@ int main() {
     dispatcher->terminate();
   };
 
-  "destruction_after_dispatcher_termination"_test = [] {
+  "destruction_before_dispatcher_termination"_test = [] {
     auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
     auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
 
@@ -1350,10 +1351,9 @@ int main() {
 
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
+    monitor = nullptr;
     dispatcher->terminate();
     dispatcher = nullptr;
-
-    monitor = nullptr;
 
     expect(true);
   };
