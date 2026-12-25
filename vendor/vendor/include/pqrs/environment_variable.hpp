@@ -1,6 +1,6 @@
 #pragma once
 
-// pqrs::environment_variable v2.0.0
+// pqrs::environment_variable v2.1.0
 
 // (C) Copyright Takayama Fumihiko 2018.
 // Distributed under the Boost Software License, Version 1.0.
@@ -33,7 +33,9 @@ inline void load_environment_variables_from_file(const std::filesystem::path& pa
     std::string line;
     while (std::getline(in, line)) {
       auto kv = parser::parse_line(line);
-      if (!kv) continue;
+      if (!kv) {
+        continue;
+      }
 
       auto overwrite = 1;
       if (setenv(kv->first.c_str(), kv->second.c_str(), overwrite) == 0) {
